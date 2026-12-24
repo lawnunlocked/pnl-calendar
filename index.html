@@ -2302,37 +2302,134 @@
           : (isDailyView ? bars : generatePlannerDailyBars(symbol, side, currPrice));
         const htf = analyzeDailyContext(htfBars, side, currPrice, entry, riskPerShare, symbol);
 
-        // 7. Actionable Breakout & Continuation Grading (with Hard Sub-$50 Gates)
-        let score = 35;
+        // 7. Momentum Leader Grading: Liquidity ($Vol), ADR%, Prior Big Move + Coil, RS Proxy, RVOL
+        // (AVWAP removed for now while refining its rules.)
+        let score = 30;
         const factors = [];
         const reasons = [];
         const failedGates = [];
-        const distVwapPct = ((currPrice - vwap) / vwap) * 100;
 
-        // Metric 1: Estimated Daily Dollar Volume (Liquidity)
-        // NOTE: Alpaca's free 'iex' feed only reports single-venue IEX volume (not consolidated US tape),
-        // and IEX share varies wildly per ticker. Treat IEX as neutral (0 pts) so it never falsely blocks AMC or passes SGHT.
+        // Metric 1: Dollar Volume (Top Priority Liquidity)
         const isIexFeed = (dailyBars && dailyBars._feed === 'iex');
         const dailyAvgDollarVol = htfBars.slice(-20).reduce((acc, b) => acc + ((b.v || 0) * (b.c || currPrice)), 0) / Math.max(1, Math.min(20, htfBars.length));
         const dVolM = dailyAvgDollarVol / 1e6;
         if (isIexFeed) {
           const iexStr = dVolM >= 10 ? `$${Math.round(dVolM)}M` : `$${dVolM.toFixed(2)}M`;
           factors.push({ label: `IEX ${iexStr}`, delta: 0 });
-          reasons.push(`IEX-only volume (${iexStr}/day) — single-venue feed cannot verify consolidated $ vol; confirm ≥$15M–$20M in your broker.`);
+          reasons.push(`IEX-only volume (${iexStr}/day) — verify consolidated $ vol ≥$20M in your broker.`);
         } else {
           const liqTag = `Liq $${dVolM >= 10 ? Math.round(dVolM) : dVolM.toFixed(1)}M`;
-          if (dVolM >= 20) {
-            score += 12; factors.push({ label: liqTag, delta: 12 });
+          if (dVolM >= 50) {
+            score += 20; factors.push({ label: liqTag, delta: 20 });
+            reasons.push(`Elite institutional liquidity (~$${Math.round(dVolM)}M/day dollar volume).`);
+          } else if (dVolM >= 20) {
+            score += 14; factors.push({ label: liqTag, delta: 14 });
           } else if (dVolM >= 10) {
             score += 6; factors.push({ label: liqTag, delta: 6 });
           } else {
-            score -= 16; factors.push({ label: liqTag, delta: -16 });
+            score -= 18; factors.push({ label: liqTag, delta: -18 });
             failedGates.push('Thin Liquidity (<$10M/day)');
-            reasons.push(`Low dollar volume (~$${dVolM.toFixed(1)}M/day) — higher slippage & trap risk on sub-$50 names.`);
+            reasons.push(`Low dollar volume (~$${dVolM.toFixed(1)}M/day) — slippage & trap risk.`);
           }
         }
 
-        // Metric 2: Repeatedly Tested Level (Touches within 0.6% of Entry Trigger)
+        // Metric 2: ADR% (20-day Average Daily Range — fast mover priority)
+        const adrSlice = htfBars.slice(-20);
+        const adrRatios = adrSlice.filter(b => b.l > 0 && b.h >= b.l).map(b => b.h / b.l);
+        const adrPct = adrRatios.length ? ((adrRatios.reduce((a, b) => a + b, 0) / adrRatios.length) - 1) * 100 : 0;
+        const adrTag = `ADR ${adrPct.toFixed(1)}%`;
+        if (adrPct >= 5.0) {
+          score += 18; factors.push({ label: adrTag, delta: 18 });
+          reasons.push(`High ADR (${adrPct.toFixed(1)}%) — capable of big moves quickly.`);
+        } else if (adrPct >= 3.5) {
+          score += 12; factors.push({ label: adrTag, delta: 12 });
+        } else if (adrPct >= 2.5) {
+          score += 4; factors.push({ label: adrTag, delta: 4 });
+        } else {
+          score -= 10; factors.push({ label: adrTag, delta: -10 });
+          reasons.push(`Slow mover (ADR ${adrPct.toFixed(1)}%) — limited short-term range.`);
+        }
+
+        // Metric 3: Prior Big Move + Tight Consolidation (Power Play / Flag / Base)
+        const dLen = htfBars.length;
+        const lookBack = Math.min(40, Math.max(5, dLen));
+        const baseWindow = htfBars.slice(Math.max(0, dLen - lookBack), Math.max(1, dLen - 3));
+        const recent20 = htfBars.slice(Math.max(0, dLen - 20));
+        const priorLow = baseWindow.length ? Math.min(...baseWindow.map(b => b.l)) : currPrice;
+        const priorHigh = baseWindow.length ? Math.max(...baseWindow.map(b => b.h)) : currPrice;
+        const recentHigh = recent20.length ? Math.max(...recent20.map(b => b.h)) : currPrice;
+        const recentLow = recent20.length ? Math.min(...recent20.map(b => b.l)) : currPrice;
+        const legMovePct = isLong
+          ? (priorLow > 0 ? ((recentHigh - priorLow) / priorLow) * 100 : 0)
+          : (priorHigh > 0 ? ((priorHigh - recentLow) / priorHigh) * 100 : 0);
+
+        const pctRanges = bars.map(b => (b.c > 0 ? (b.h - b.l) / b.c : 0));
+        const recentRange = pctRanges.slice(-5).reduce((a, b) => a + b, 0) / Math.min(5, pctRanges.length);
+        const priorPool = pctRanges.slice(0, Math.max(1, n - 5));
+        const priorRange = priorPool.reduce((a, b) => a + b, 0) / Math.max(1, priorPool.length);
+        const coilRatio = priorRange > 0 ? recentRange / priorRange : 1;
+
+        if (legMovePct >= 30) {
+          score += 10; factors.push({ label: `Leg +${Math.round(legMovePct)}%`, delta: 10 });
+          reasons.push(`Strong prior impulse (${legMovePct.toFixed(0)}%) setting up continuation.`);
+        } else if (legMovePct >= 15) {
+          score += 6; factors.push({ label: `Leg +${Math.round(legMovePct)}%`, delta: 6 });
+        } else if (legMovePct < 6) {
+          score -= 4; factors.push({ label: `Leg ${Math.round(legMovePct)}%`, delta: -4 });
+        }
+
+        const entryDistPct = entry > 0 ? Math.abs(((currPrice - entry) / entry) * 100) : 0;
+        const isChasingEntry = (isLong && currPrice > entry * (isDailyView ? 1.075 : 1.028)) || (!isLong && currPrice < entry * (isDailyView ? 0.925 : 0.972));
+        if (isChasingEntry) {
+          score -= 12; factors.push({ label: 'Chasing', delta: -12 });
+          failedGates.push(`Extended (${entryDistPct.toFixed(1)}% past entry)`);
+          reasons.push(`Price is already ${entryDistPct.toFixed(1)}% past the entry trigger — avoid chasing.`);
+        } else if (coilRatio <= 0.78) {
+          score += 12; factors.push({ label: 'Tight Coil', delta: 12 });
+          reasons.push(`Tight volatility contraction (${(coilRatio * 100).toFixed(0)}% of prior range) before breakout.`);
+        } else if (coilRatio <= 1.15) {
+          score += 4; factors.push({ label: 'Coil', delta: 4 });
+        } else {
+          score -= 8; factors.push({ label: 'Loose', delta: -8 });
+          reasons.push(`Wide/volatile recent bars (${(coilRatio * 100).toFixed(0)}% of prior range) — higher stop-out risk.`);
+        }
+
+        // Metric 4: Multi-Window Relative Strength Proxy (weighted 20D/40D/60D ROC)
+        const rocAt = (k) => {
+          if (htfBars.length <= k || htfBars[htfBars.length - 1 - k].c <= 0) return null;
+          return ((htfBars[htfBars.length - 1].c - htfBars[htfBars.length - 1 - k].c) / htfBars[htfBars.length - 1 - k].c) * 100;
+        };
+        const r20 = rocAt(20) ?? rocAt(Math.max(1, htfBars.length - 1)) ?? 0;
+        const r40 = rocAt(40) ?? r20;
+        const r60 = rocAt(59) ?? r40;
+        const rsRaw = Number(((isLong ? 1 : -1) * (0.40 * r20 + 0.35 * r40 + 0.25 * r60)).toFixed(1));
+        if (rsRaw >= 25) {
+          score += 12; factors.push({ label: `Mom +${Math.round(rsRaw)}%`, delta: 12 });
+        } else if (rsRaw >= 10) {
+          score += 7; factors.push({ label: `Mom +${Math.round(rsRaw)}%`, delta: 7 });
+        } else if (rsRaw < 0) {
+          score -= 10; factors.push({ label: `Mom ${Math.round(rsRaw)}%`, delta: -10 });
+          reasons.push(`Negative composite momentum (${rsRaw.toFixed(1)}%) — lagging relative strength.`);
+        }
+
+        // Metric 5: Volume Expansion Confirmation (RVOL — secondary to $Vol, ADR%, RS)
+        let volDelta = 0;
+        if (rvol >= 2.0) {
+          volDelta = 12;
+          reasons.push(`Volume expansion (${rvol.toFixed(2)}× avg) confirming breakout participation.`);
+        } else if (rvol >= 1.5) {
+          volDelta = 8;
+        } else if (rvol >= 1.1) {
+          volDelta = 3;
+        } else if (rvol < 0.85) {
+          volDelta = -10;
+          failedGates.push(`Low Volume (${rvol.toFixed(2)}×)`);
+          reasons.push(`Light volume (${rvol.toFixed(2)}× avg) — higher false-breakout odds.`);
+        }
+        score += volDelta;
+        factors.push({ label: `RVOL ${rvol.toFixed(1)}×`, delta: volDelta });
+
+        // Metric 6: Repeatedly Tested Level (Touches within 0.6% of Entry)
         let levelTouches = 0;
         const touchTol = entry * 0.006;
         for (let i = 0; i < n; i++) {
@@ -2342,86 +2439,17 @@
           if (hit) levelTouches++;
         }
         if (levelTouches >= 3) {
-          score += 10; factors.push({ label: `Lvl ${levelTouches}t`, delta: 10 });
-          reasons.push(`Level tested ${levelTouches}× around $${entry.toFixed(2)} — clear battleground.`);
-        } else if (levelTouches === 2) {
-          score += 5; factors.push({ label: 'Lvl 2t', delta: 5 });
-        } else {
-          score -= 8; factors.push({ label: `Lvl ${levelTouches}t`, delta: -8 });
-          reasons.push(`Only ${levelTouches} touch near $${entry.toFixed(2)} — unproven level.`);
+          score += 6; factors.push({ label: `Lvl ${levelTouches}t`, delta: 6 });
+        } else if (levelTouches === 0) {
+          score -= 4; factors.push({ label: 'Lvl 0t', delta: -4 });
         }
 
-        // Metric 3: Compression / Volatility Contraction Into the Level + Anti-Chasing
-        const pctRanges = bars.map(b => (b.c > 0 ? (b.h - b.l) / b.c : 0));
-        const recentRange = pctRanges.slice(-5).reduce((a, b) => a + b, 0) / Math.min(5, pctRanges.length);
-        const priorPool = pctRanges.slice(0, Math.max(1, n - 5));
-        const priorRange = priorPool.reduce((a, b) => a + b, 0) / Math.max(1, priorPool.length);
-        const coilRatio = priorRange > 0 ? recentRange / priorRange : 1;
-
-        const absDist = Math.abs(distVwapPct);
-        const extHigh = isDailyView ? 7.5 : 2.5;
-        const extWarn = isDailyView ? 5.0 : 1.8;
-        const isExtendedRightDir = (isLong && distVwapPct > 0) || (!isLong && distVwapPct < 0);
-
-        if (isExtendedRightDir && absDist > extHigh) {
-          score -= 16; factors.push({ label: 'Coil/Ext', delta: -16 });
-          failedGates.push(`Extended (${absDist.toFixed(1)}% from AVWAP)`);
-          reasons.push(`Stretched ${absDist.toFixed(1)}% from AVWAP — chasing risk; wait for Pullback Entry.`);
-        } else if (coilRatio <= 0.78) {
-          score += 12; factors.push({ label: 'Coil', delta: 12 });
-          reasons.push(`Tight compression (${(coilRatio * 100).toFixed(0)}% of prior bar range) into the level.`);
-        } else if (coilRatio <= 1.15) {
-          score += 4; factors.push({ label: 'Coil', delta: 4 });
-        } else {
-          score -= 10; factors.push({ label: 'Loose', delta: -10 });
-          reasons.push(`Wide/volatile recent bars (${(coilRatio * 100).toFixed(0)}% of prior range) — higher stop-out risk.`);
-        }
-        if (isExtendedRightDir && absDist > extWarn && absDist <= extHigh) {
-          score -= 6; factors.push({ label: 'Ext', delta: -6 });
-        }
-
-        // Metric 4: Volume Expansion on Break (Recent RVOL + High-Vol AVWAP Anchor)
-        const anchorVolRatio = avgVol > 0 ? (bars[avwap.anchorIdx]?.v || 0) / avgVol : 1;
-        let volDelta = 0;
-        if (rvol >= 2.0) {
-          volDelta = 16;
-          reasons.push(`Institutional volume expansion (${rvol.toFixed(2)}× avg) confirming the break.`);
-        } else if (rvol >= 1.5) {
-          volDelta = 12;
-          reasons.push(`Strong volume expansion (${rvol.toFixed(2)}× avg) confirming participation.`);
-        } else if (rvol >= 1.1) {
-          volDelta = 5;
-        } else if (rvol < 0.85) {
-          volDelta = -14;
-          failedGates.push(`Low Volume (${rvol.toFixed(2)}×)`);
-          reasons.push(`Light volume (${rvol.toFixed(2)}× avg) — higher false-breakout odds.`);
-        }
-        if (anchorVolRatio >= 1.4) {
-          volDelta += 4;
-          reasons.push(`High-volume OHLC/4 AVWAP anchor (${anchorVolRatio.toFixed(2)}× avg bar vol).`);
-        }
-        score += volDelta;
-        factors.push({ label: `Vol ${rvol.toFixed(1)}×`, delta: volDelta });
-
-        // Metric 5: OHLC/4 AVWAP Control + Validation Bonus
-        if ((isLong && currPrice > vwap) || (!isLong && currPrice < vwap)) {
-          const avBonus = avwap.validated ? 13 : 10;
-          score += avBonus; factors.push({ label: 'AVWAP', delta: avBonus });
-        } else {
-          score -= 14; factors.push({ label: 'AVWAP', delta: -14 });
-          reasons.push(`Price is on the wrong side of OHLC/4 AVWAP (${distVwapPct >= 0 ? '+' : ''}${distVwapPct.toFixed(2)}%).`);
-        }
-
-        // Metric 6: Higher-Timeframe Daily Trend + Daily EMA20 Extension Gate
+        // Metric 7: Higher-Timeframe Daily Trend + Daily EMA20 Extension Gate
         if (htf.trendAlign === 'aligned') {
-          score += 10; factors.push({ label: 'HTF', delta: 10 });
-          reasons.push(`Daily ${htf.trend} aligned (EMA20 $${htf.ema20.toFixed(2)} / EMA50 $${htf.ema50.toFixed(2)}).`);
-        } else if (htf.trendAlign === 'neutral') {
-          score += 3; factors.push({ label: 'HTF', delta: 3 });
-          reasons.push(`Daily chart is ${htf.trend.toLowerCase()} — reduce size or confirm break.`);
-        } else {
-          score -= 16; factors.push({ label: 'HTF', delta: -16 });
-          reasons.push(`Fighting Daily ${htf.trend} — counter-trend entries carry lower follow-through.`);
+          score += 6; factors.push({ label: 'HTF', delta: 6 });
+        } else if (htf.trendAlign === 'against') {
+          score -= 14; factors.push({ label: 'HTF', delta: -14 });
+          reasons.push(`Fighting Daily ${htf.trend} — lower follow-through.`);
         }
         const dailyEma20ExtPct = htf.ema20 > 0 ? ((currPrice - htf.ema20) / htf.ema20) * 100 : 0;
         const isDailyExtended = (isLong && dailyEma20ExtPct > 12) || (!isLong && dailyEma20ExtPct < -12);
@@ -2429,31 +2457,28 @@
           score -= 14;
           factors.push({ label: `D-Ext ${dailyEma20ExtPct > 0 ? '+' : ''}${dailyEma20ExtPct.toFixed(0)}%`, delta: -14 });
           failedGates.push(`Daily Extended (${dailyEma20ExtPct > 0 ? '+' : ''}${dailyEma20ExtPct.toFixed(1)}% vs EMA20)`);
-          reasons.push(`Stretched ${dailyEma20ExtPct > 0 ? '+' : ''}${dailyEma20ExtPct.toFixed(1)}% from Daily EMA20 ($${htf.ema20.toFixed(2)}) — wait for pullback/base before A+ entry.`);
+          reasons.push(`Stretched ${dailyEma20ExtPct > 0 ? '+' : ''}${dailyEma20ExtPct.toFixed(1)}% from Daily EMA20 ($${htf.ema20.toFixed(2)}) — wait for base/pullback.`);
         }
 
-        // Metric 7: Overhead Room / ≥2R Payoff Gate
+        // Metric 8: Overhead Room / ≥2R Payoff Gate
         if (htf.roomR >= 2.5) {
-          score += 12; factors.push({ label: 'Room', delta: 12 });
-        } else if (htf.roomR >= 2.0) {
           score += 8; factors.push({ label: 'Room', delta: 8 });
+        } else if (htf.roomR >= 2.0) {
+          score += 5; factors.push({ label: 'Room', delta: 5 });
         } else if (htf.roomR >= 1.2) {
           score -= 8; factors.push({ label: 'Room', delta: -8 });
           failedGates.push(`Room <2R (${htf.roomR.toFixed(1)}R)`);
-          reasons.push(`Only ${htf.roomR.toFixed(1)}R room to Daily ${isLong ? 'resistance' : 'support'} ($${htf.nextWall.toFixed(2)}).`);
         } else {
-          score -= 18; factors.push({ label: 'Room', delta: -18 });
+          score -= 16; factors.push({ label: 'Room', delta: -16 });
           failedGates.push(`Blocked (${htf.roomR.toFixed(1)}R room)`);
-          reasons.push(`Blocked: Daily ${isLong ? 'resistance' : 'support'} sits just ${htf.roomR.toFixed(1)}R away ($${htf.nextWall.toFixed(2)}).`);
         }
 
-        // Combine Daily MTF quality WITH live Intraday confirmation FIRST so A+ verdict reads the FINAL MTF status!
-        const intraAvwapOk = isLong ? (currPrice > vwap) : (currPrice < vwap);
+        // Combine Daily MTF quality WITH live Intraday structure BEFORE verdict (no AVWAP dependency)
         const intraStructOk = isLong ? hasHigherLows : hasLowerHighs;
         if (htf.dailyClash) {
           htf.mtfLevel = 'clash';
           htf.mtfLabel = 'Daily Clash';
-        } else if (htf.dailyFullOk && intraAvwapOk && intraStructOk && !isDailyExtended) {
+        } else if (htf.dailyFullOk && intraStructOk && !isDailyExtended) {
           htf.mtfLevel = 'full';
           htf.mtfLabel = 'MTF Full';
         } else {
@@ -2465,35 +2490,34 @@
           if (!htf.rangePosOk) misses.push('20D range pos');
           if (!htf.dailyStructOk) misses.push('Daily HL/LH');
           if (isDailyExtended) misses.push('Daily ext >12%');
-          if (!intraAvwapOk) misses.push('below AVWAP');
           if (!intraStructOk) misses.push('intraday HL/LH');
-          if (misses.length) reasons.push(`MTF degraded to Partial (missed: ${misses.slice(0, 3).join(', ')}).`);
+          if (misses.length) reasons.push(`MTF Partial (missed: ${misses.slice(0, 3).join(', ')}).`);
         }
 
         score = Math.max(0, Math.min(100, score));
         const hasGateBlock = failedGates.length > 0;
-        const hasEventAnchor = /gap|event/i.test(avwap.anchorReason || '');
-        const hasAutoCatalyst = hasEventAnchor || rvol >= 2.0;
+        const hasAutoCatalyst = legMovePct >= 30 || rvol >= 2.0;
         const hasCatalyst = Boolean(manualCatalyst) || hasAutoCatalyst;
-        const catalystLabel = manualCatalyst ? 'News/Cat' : hasEventAnchor ? 'Gap Event' : (rvol >= 2.0 ? 'Vol Shock' : '');
+        const catalystLabel = manualCatalyst ? 'News/Cat' : (rvol >= 2.0 ? 'Vol Shock' : (legMovePct >= 30 ? 'Big Move' : ''));
 
-        // Elite A+ Requirements (strictly enforced AFTER final MTF check + Daily extension gate):
+        // Elite A+ Requirements: high score, zero gates, MTF Full, strong liquidity/ADR/momentum
         const aPlusMisses = [];
         if (htf.mtfLevel !== 'full') aPlusMisses.push('MTF Full');
-        if (rvol < 1.35) aPlusMisses.push('RVOL ≥1.35×');
-        if (!hasCatalyst) aPlusMisses.push('Catalyst/2×Vol');
+        if (!isIexFeed && dVolM < 20) aPlusMisses.push('$20M+ Vol');
+        if (adrPct < 3.5) aPlusMisses.push('ADR ≥3.5%');
+        if (rvol < 1.1) aPlusMisses.push('RVOL ≥1.1×');
 
         let verdict, verdictCls;
-        if (score >= 88 && !hasGateBlock && aPlusMisses.length === 0) {
+        if (score >= 85 && !hasGateBlock && aPlusMisses.length === 0) {
           verdict = 'A+ Setup';
           verdictCls = 'bg-emerald-600 text-white';
-        } else if (score >= 70 && !hasGateBlock) {
+        } else if (score >= 68 && !hasGateBlock) {
           verdict = 'B Setup';
           verdictCls = 'bg-blue-600 text-white';
-          if (score >= 88 && aPlusMisses.length) {
+          if (score >= 85 && aPlusMisses.length) {
             reasons.push(`Held at B (needs ${aPlusMisses.join(', ')} for A+).`);
           }
-        } else if (score >= 55) {
+        } else if (score >= 52) {
           verdict = hasGateBlock ? 'Watch (Gated)' : 'Watch';
           verdictCls = 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300';
         } else {
@@ -2501,20 +2525,20 @@
           verdictCls = 'bg-rose-600 text-white';
         }
 
-        // Multi-Timeframe Focus Priority Score for #1/#2/#3 ranking (keeps core grading scale intact):
-        // Weights: Daily MTF Alignment (35%), RVOL Surge (25%), Clear Room in R (20%), Tightness/Coil (15%), AVWAP Reactions (5%)
-        const mtfPts = htf.mtfLevel === 'full' ? 35 : (htf.mtfLevel === 'partial' ? 15 : 0);
-        const rvolNorm = Math.min(4.0, Math.max(0, rvol)) / 4.0;
-        const roomNorm = Math.min(6.0, Math.max(0, htf.roomR)) / 6.0;
-        const coilNorm = Math.min(1.0, Math.max(0, (1.4 - coilRatio) / 0.9));
-        const reactNorm = Math.min(5, avwap.reactions || 0) / 5.0;
-        const priorityScore = Number((mtfPts + (rvolNorm * 25) + (roomNorm * 20) + (coilNorm * 15) + (reactNorm * 5)).toFixed(1));
+        // Priority score (peer RS percentile added right after universe analysis in renderPlanner):
+        const liqNorm = isIexFeed ? 0.5 : Math.min(1, dVolM / 80);
+        const adrNorm = Math.min(1, adrPct / 8);
+        const coilNorm = Math.min(1, Math.max(0, (1.4 - coilRatio) / 0.8));
+        const legNorm = Math.min(1, Math.max(0, legMovePct / 50));
+        const rvolNorm = Math.min(1, rvol / 3.0);
+        const priorityScore = Number(((liqNorm * 25) + (adrNorm * 25) + (coilNorm * 8) + (legNorm * 7) + (rvolNorm * 10)).toFixed(1));
+        const rsRank = 50; // populated with true peer percentile (1-99) in renderPlanner
 
         return {
           currPrice, vwap, vwapSeries, avwap, orbHigh, orbLow, r1, s1, rvol, priorityScore,
           boEntry, pbEntry, entry, entryLabel, stop, target2R,
           riskPerShare, shares, sharesByRisk, cashCapped, posValue, maxReward, maxLoss, rUnit, hasCatalyst, catalystLabel, aPlusMisses,
-          htf, factors, failedGates, dVolM, levelTouches, coilRatio, priorityScore, score, verdict, verdictCls, reasons
+          htf, factors, failedGates, dVolM, adrPct, legMovePct, rsRaw, rsRank, levelTouches, coilRatio, priorityScore, score, verdict, verdictCls, reasons
         };
       }
 
@@ -2627,61 +2651,7 @@
           ctx.fillRect(x - barW / 2, top, barW, h);
         });
 
-        // Anchored VWAP on OHLC/4 (Thesis rules: starts ON anchor bar; blue=low, orange=high)
-        if (ta.avwap) {
-          const av = ta.avwap;
-          const aColor = av.color;
-          // On Daily chart, shade ±0.25 ATR zone around AVWAP (Thesis §2c)
-          if (tf === '1D' && av.zoneHalf > 0) {
-            ctx.save();
-            ctx.fillStyle = av.anchorKind === 'low'
-              ? (isDark ? 'rgba(37,99,235,0.16)' : 'rgba(37,99,235,0.10)')
-              : (isDark ? 'rgba(234,88,12,0.16)' : 'rgba(234,88,12,0.10)');
-            ctx.beginPath();
-            let started = false;
-            for (let i = av.anchorIdx; i < bars.length; i++) {
-              const v = av.series[i]; if (v === null) continue;
-              const x = xB(i), y = yP(v + av.zoneHalf);
-              if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
-            }
-            for (let i = bars.length - 1; i >= av.anchorIdx; i--) {
-              const v = av.series[i]; if (v === null) continue;
-              ctx.lineTo(xB(i), yP(v - av.zoneHalf));
-            }
-            ctx.closePath();
-            ctx.fill();
-            ctx.restore();
-          }
-
-          ctx.save();
-          ctx.strokeStyle = aColor;
-          ctx.lineWidth = 2.0;
-          ctx.beginPath();
-          let startedLine = false;
-          for (let i = av.anchorIdx; i < bars.length; i++) {
-            const v = av.series[i]; if (v === null) continue;
-            const x = xB(i), y = yP(v);
-            if (!startedLine) { ctx.moveTo(x, y); startedLine = true; } else ctx.lineTo(x, y);
-          }
-          ctx.stroke();
-
-          // Anchor arrow marker (▲ ANCHOR below low anchor, ▼ ANCHOR above high anchor)
-          const ax = xB(av.anchorIdx);
-          const ay = av.anchorKind === 'low'
-            ? Math.min(pad.top + plotH - 12, yP(bars[av.anchorIdx].l) + 9)
-            : Math.max(pad.top + 14, yP(bars[av.anchorIdx].h) - 9);
-          ctx.fillStyle = aColor;
-          ctx.font = '700 8px Inter, system-ui, sans-serif';
-          ctx.textAlign = 'center';
-          if (av.anchorKind === 'low') {
-            ctx.fillText('▲', ax, ay);
-            ctx.fillText('ANCHOR', Math.max(pad.left + 18, Math.min(pad.left + plotW * 0.70 - 18, ax)), ay + 8);
-          } else {
-            ctx.fillText('ANCHOR', Math.max(pad.left + 18, Math.min(pad.left + plotW * 0.70 - 18, ax)), ay - 7);
-            ctx.fillText('▼', ax, ay + 1);
-          }
-          ctx.restore();
-        }
+        // AVWAP overlay removed for now while refining anchor placement
 
         // Draw the 3 clean position lines (with non-overlapping Y check for right tags)
         const keyLines = [
@@ -2719,9 +2689,9 @@
         // Thesis-formatted top legend
         ctx.font = '600 9px Inter, system-ui, sans-serif';
         ctx.textAlign = 'left';
-        ctx.fillStyle = ta.avwap ? ta.avwap.color : '#2563eb';
-        const avTitle = ta.avwap ? `— AVWAP (${ta.avwap.anchorReason}) $${ta.vwap.toFixed(2)}` : `— AVWAP $${ta.vwap.toFixed(2)}`;
-        ctx.fillText(avTitle, pad.left, 14);
+        ctx.fillStyle = muted;
+        const statLine = `ADR ${ta.adrPct ? ta.adrPct.toFixed(1) : '—'}%  ·  $${ta.dVolM >= 10 ? Math.round(ta.dVolM) : ta.dVolM.toFixed(1)}M/d  ·  RS ${ta.rsRank ?? '—'}  ·  RVOL ${ta.rvol.toFixed(1)}×`;
+        ctx.fillText(statLine, pad.left, 14);
         ctx.textAlign = 'right';
         ctx.fillStyle = item.source === 'ohlc' ? '#059669' : '#d97706';
         ctx.fillText(item.source === 'ohlc' ? (item.feedUsed === 'sip' ? `SIP ${tf} (15m dly)` : `Live ${tf}`) : `SIMULATED ${tf}`, pad.left + plotW + pad.right - 4, 14);
@@ -3056,6 +3026,16 @@
 
         // Tag the top 3 A+ setups with #1, #2, #3 Focus badges (MTF Full first; never badge a Daily Clash!)
         let apRank = 0;
+        // Compute statistical Relative Strength peer percentile (1-99) across all tickers in watchlist
+        if (analyzed.length) {
+          const sortedRs = analyzed.slice().sort((a, b) => (a.ta.rsRaw || 0) - (b.ta.rsRaw || 0));
+          const denom = Math.max(1, sortedRs.length - 1);
+          sortedRs.forEach((entry, idx) => {
+            const pct = sortedRs.length === 1 ? 50 : Math.max(1, Math.min(99, Math.round((idx / denom) * 98) + 1));
+            entry.ta.rsRank = pct;
+            entry.ta.priorityScore = Number((entry.ta.priorityScore + (pct / 100) * 25).toFixed(1));
+          });
+        }
         const focusRanked = analyzed.slice().sort((a, b) =>
           (mtfRank(b.ta.htf.mtfLevel) - mtfRank(a.ta.htf.mtfLevel)) ||
           (b.ta.priorityScore - a.ta.priorityScore) ||
@@ -3150,7 +3130,8 @@
                     <button type="button" data-fv-star="${escapeHtml(item.id)}" aria-label="Toggle watchlist star" class="text-sm leading-none transition ${item.starred ? 'text-amber-400 scale-110' : 'text-slate-500 hover:text-amber-300'}">${item.starred ? '★' : '☆'}</button>
                     <span class="font-bold text-white tracking-tight">${escapeHtml(item.symbol)}</span>
                     <span class="text-[9px] font-bold px-1.5 py-0.5 rounded-full whitespace-nowrap ${ta.verdictCls}">${escapeHtml(ta.verdict.replace(' Setup', ''))}</span>
-                    <span class="text-[9px] font-bold px-1 py-0.5 rounded ${ta.htf.mtfLevel === 'full' ? 'bg-emerald-600/90 text-white' : ta.htf.mtfLevel === 'partial' ? 'bg-amber-500/20 text-amber-300' : 'bg-rose-600/90 text-white'}">${escapeHtml(ta.htf.mtfLabel)}</span>
+                    <span class="text-[9px] font-bold px-1 py-0.5 rounded bg-slate-800 text-sky-300 whitespace-nowrap">ADR ${ta.adrPct.toFixed(1)}%</span>
+                    <span class="text-[9px] font-bold px-1 py-0.5 rounded whitespace-nowrap ${ta.rsRank >= 80 ? 'bg-emerald-600/80 text-white' : ta.rsRank <= 25 ? 'bg-rose-700/80 text-white' : 'bg-slate-800 text-slate-300'}">RS ${ta.rsRank}</span>
                   </div>
                   <div class="font-semibold tabular whitespace-nowrap text-[11px] ${chgCls}">${chg >= 0 ? '+' : ''}${chg.toFixed(2)} (${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(2)}%)</div>
                 </div>
@@ -3257,7 +3238,7 @@
                 <span>Daily: ${escapeHtml(ta.htf.trend)}</span>
                 <span class="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wide ${ta.htf.mtfLevel === 'full' ? 'bg-emerald-600 text-white' : ta.htf.mtfLevel === 'partial' ? 'bg-amber-200 text-amber-900 dark:bg-amber-900/70 dark:text-amber-200' : 'bg-rose-600 text-white'}">${escapeHtml(ta.htf.mtfLabel)}</span>
               </span>
-              <span class="text-slate-500 dark:text-slate-400">Anchor: <strong class="text-slate-800 dark:text-slate-100">${escapeHtml(ta.avwap.anchorTime)}</strong> (${ta.avwap.validated ? 'Validated' : 'Untested'})</span>
+              <span class="text-slate-500 dark:text-slate-400">ADR <strong class="text-slate-800 dark:text-slate-100">${ta.adrPct.toFixed(1)}%</strong> &bull; $${ta.dVolM >= 10 ? Math.round(ta.dVolM) : ta.dVolM.toFixed(1)}M/d &bull; <strong class="${ta.rsRank >= 80 ? 'text-emerald-600 dark:text-emerald-400' : ta.rsRank <= 25 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-800 dark:text-slate-100'}">RS ${ta.rsRank}</strong></span>
               <span class="text-slate-500 dark:text-slate-400">${item.side === 'LONG' ? 'Next Res' : 'Next Sup'}: <strong class="text-slate-800 dark:text-slate-100">$${ta.htf.nextWall.toFixed(2)}</strong> (${ta.htf.roomR.toFixed(1)}R room)</span>
             </div>
 
