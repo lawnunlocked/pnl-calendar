@@ -491,6 +491,10 @@
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <div class="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 p-0.5 text-xs">
+              <button type="button" data-pl-view="cards" class="pl-view-btn px-2.5 py-1 rounded-md font-semibold bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm">Cards</button>
+              <button type="button" data-pl-view="grid" class="pl-view-btn px-2.5 py-1 rounded-md font-medium text-slate-600 dark:text-slate-400">Finviz Grid</button>
+            </div>
+            <div class="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 p-0.5 text-xs">
               <button type="button" data-pl-tf="5m" class="pl-tf-btn px-2.5 py-1 rounded-md font-semibold bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm">5m</button>
               <button type="button" data-pl-tf="15m" class="pl-tf-btn px-2.5 py-1 rounded-md font-medium text-slate-600 dark:text-slate-400">15m</button>
               <button type="button" data-pl-tf="30m" class="pl-tf-btn px-2.5 py-1 rounded-md font-medium text-slate-600 dark:text-slate-400">30m</button>
@@ -1115,6 +1119,7 @@
         plannerSearch: '',
         autoWatchlist: [],
         plannerAutoWlOpen: false,
+        plannerViewMode: 'cards',
         charts: { equity: null, drawdown: null, daily: null, weekday: null, frequency: null, grade: null }
       };
 
@@ -1704,7 +1709,7 @@
       async function fetchAlpacaBars(symbol, tf, limit = 55) {
         const alpacaTf = mapTfToAlpaca(tf);
         const isDaily = alpacaTf === '1Day';
-        const lookbackDays = isDaily ? 120 : (alpacaTf === '15Min' || alpacaTf === '30Min' ? 14 : 7);
+        const lookbackDays = isDaily ? 320 : (alpacaTf === '15Min' || alpacaTf === '30Min' ? 14 : 7);
         const startIso = new Date(Date.now() - lookbackDays * 86400000).toISOString();
         // Alpaca Free tier allows FULL consolidated US exchange volume (feed=sip) for any bar >= 15 min old!
         const endIso = new Date(Date.now() - 16 * 60000).toISOString();
@@ -2738,6 +2743,202 @@
         return false;
       }
 
+      function computeSmaSeries(values, period) {
+        const out = new Array(values.length).fill(null);
+        let sum = 0;
+        for (let i = 0; i < values.length; i++) {
+          sum += values[i];
+          if (i >= period) sum -= values[i - period];
+          if (i >= period - 1) out[i] = sum / period;
+        }
+        return out;
+      }
+
+      // Finviz-style zoomed-out Daily chart: SMA20 (purple), SMA50 (orange), SMA200 (blue),
+      // auto-detected diagonal S/R trendlines, volume histogram, and yellow right-axis last price tag.
+      function drawFinvizGridCanvas(canvas, item, dailyBars) {
+        const dpr = window.devicePixelRatio || 1;
+        const cssW = canvas.clientWidth || 380;
+        const cssH = canvas.clientHeight || 200;
+        canvas.width = Math.round(cssW * dpr);
+        canvas.height = Math.round(cssH * dpr);
+        const ctx = canvas.getContext('2d');
+        ctx.scale(dpr, dpr);
+
+        const bars = dailyBars.slice(-110); // ~5 months zoomed-out daily view
+        const n = bars.length;
+        const bg = '#0b1220';
+        const grid = 'rgba(148,163,184,0.12)';
+        const muted = '#94a3b8';
+
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, cssW, cssH);
+        if (n < 5) return;
+
+        const pad = { top: 20, right: 48, bottom: 18, left: 6 };
+        const plotW = Math.max(80, cssW - pad.left - pad.right);
+        const fullH = Math.max(80, cssH - pad.top - pad.bottom);
+        const priceH = fullH * 0.80;
+        const volH = fullH * 0.18;
+        const volTop = pad.top + priceH + fullH * 0.02;
+
+        const closes = dailyBars.map(b => b.c);
+        const sma20All = computeSmaSeries(closes, 20);
+        const sma50All = computeSmaSeries(closes, 50);
+        const sma200All = computeSmaSeries(closes, 200);
+        const off = Math.max(0, dailyBars.length - n);
+        const sma20 = sma20All.slice(off);
+        const sma50 = sma50All.slice(off);
+        const sma200 = sma200All.slice(off);
+
+        let minP = Math.min(...bars.map(b => b.l));
+        let maxP = Math.max(...bars.map(b => b.h));
+        [sma20, sma50, sma200].forEach(arr => arr.forEach(v => {
+          if (v !== null && v > 0) { if (v < minP) minP = v; if (v > maxP) maxP = v; }
+        }));
+        const span = Math.max(0.05, maxP - minP);
+        minP -= span * 0.05;
+        maxP += span * 0.06;
+
+        const yP = p => pad.top + ((maxP - p) / (maxP - minP)) * priceH;
+        const stepX = plotW / n;
+        const xB = i => pad.left + stepX * i + stepX / 2;
+
+        // Subtle grid + right-axis price ticks
+        ctx.save();
+        ctx.strokeStyle = grid;
+        ctx.lineWidth = 0.8;
+        ctx.fillStyle = muted;
+        ctx.font = '500 8.5px Inter, system-ui, sans-serif';
+        ctx.textAlign = 'left';
+        for (let t = 0; t <= 4; t++) {
+          const pv = minP + (maxP - minP) * (t / 4);
+          const y = yP(pv);
+          ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(pad.left + plotW, y); ctx.stroke();
+          ctx.fillText(pv >= 100 ? pv.toFixed(0) : pv.toFixed(2), pad.left + plotW + 4, y + 3);
+        }
+        ctx.restore();
+
+        // Volume histogram along bottom
+        const maxV = Math.max(1, ...bars.map(b => b.v || 0));
+        const vw = Math.max(1.2, stepX * 0.65);
+        for (let i = 0; i < n; i++) {
+          const b = bars[i];
+          const vh = ((b.v || 0) / maxV) * volH;
+          ctx.fillStyle = b.c >= b.o ? 'rgba(34,197,94,0.45)' : 'rgba(239,68,68,0.45)';
+          ctx.fillRect(xB(i) - vw / 2, volTop + volH - vh, vw, vh);
+        }
+
+        // Auto-detect diagonal swing resistance & support trendlines (Finviz style!)
+        const pivH = [], pivL = [];
+        for (let i = 3; i < n - 3; i++) {
+          let isH = true, isL = true;
+          for (let j = 1; j <= 3; j++) {
+            if (bars[i].h < bars[i - j].h || bars[i].h < bars[i + j].h) isH = false;
+            if (bars[i].l > bars[i - j].l || bars[i].l > bars[i + j].l) isL = false;
+          }
+          if (isH) pivH.push({ i, p: bars[i].h });
+          if (isL) pivL.push({ i, p: bars[i].l });
+        }
+        const drawTrend = (p1, p2, color) => {
+          if (!p1 || !p2 || p2.i === p1.i) return;
+          const slope = (p2.p - p1.p) / (p2.i - p1.i);
+          const endP = p1.p + slope * (n - 1 - p1.i);
+          ctx.save();
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          ctx.moveTo(xB(p1.i), yP(p1.p));
+          ctx.lineTo(xB(n - 1), yP(endP));
+          ctx.stroke();
+          ctx.restore();
+        };
+        if (pivH.length >= 2) {
+          const topSorted = pivH.slice(-5);
+          let bestA = topSorted[0], bestB = topSorted[topSorted.length - 1];
+          // Prefer a descending or flat resistance cap over the recent highs
+          for (let a = 0; a < topSorted.length - 1; a++) {
+            if (topSorted[a].p >= bestB.p) { bestA = topSorted[a]; break; }
+          }
+          drawTrend(bestA, bestB, 'rgba(168,85,247,0.85)');
+        }
+        if (pivL.length >= 2) {
+          const lowSorted = pivL.slice(-5);
+          let bestA = lowSorted[0], bestB = lowSorted[lowSorted.length - 1];
+          for (let a = 0; a < lowSorted.length - 1; a++) {
+            if (lowSorted[a].p <= bestB.p) { bestA = lowSorted[a]; break; }
+          }
+          drawTrend(bestA, bestB, 'rgba(56,189,248,0.85)');
+        }
+
+        // Daily candles
+        const cw = Math.max(1.4, stepX * 0.62);
+        for (let i = 0; i < n; i++) {
+          const b = bars[i];
+          const x = xB(i);
+          const up = b.c >= b.o;
+          ctx.strokeStyle = up ? '#22c55e' : '#ef4444';
+          ctx.lineWidth = 0.85;
+          ctx.beginPath(); ctx.moveTo(x, yP(b.h)); ctx.lineTo(x, yP(b.l)); ctx.stroke();
+          ctx.fillStyle = up ? '#22c55e' : '#ef4444';
+          const top = Math.min(yP(b.o), yP(b.c));
+          const h = Math.max(1.2, Math.abs(yP(b.c) - yP(b.o)));
+          ctx.fillRect(x - cw / 2, top, cw, h);
+        }
+
+        // Plot SMA20 (purple), SMA50 (orange), SMA200 (sky blue)
+        const drawLine = (arr, color, lw) => {
+          ctx.save();
+          ctx.strokeStyle = color;
+          ctx.lineWidth = lw;
+          ctx.beginPath();
+          let started = false;
+          for (let i = 0; i < arr.length; i++) {
+            if (arr[i] === null) continue;
+            const x = xB(i), y = yP(arr[i]);
+            if (!started) { ctx.moveTo(x, y); started = true; } else ctx.lineTo(x, y);
+          }
+          ctx.stroke();
+          ctx.restore();
+        };
+        drawLine(sma200, '#38bdf8', 1.2);
+        drawLine(sma50, '#f59e0b', 1.25);
+        drawLine(sma20, '#c084fc', 1.25);
+
+        // Right-axis last price highlight pill (Finviz yellow tag)
+        const lastC = bars[n - 1].c;
+        const yLast = Math.max(pad.top + 8, Math.min(pad.top + priceH - 8, yP(lastC)));
+        ctx.fillStyle = '#eab308';
+        ctx.fillRect(pad.left + plotW + 2, yLast - 7, pad.right - 4, 14);
+        ctx.fillStyle = '#0f172a';
+        ctx.font = '700 8.5px Inter, system-ui, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillText(lastC.toFixed(2), pad.left + plotW + 4, yLast + 3);
+
+        // Top-left SMA legend readout
+        const l20 = sma20[n - 1], l50 = sma50[n - 1], l200 = sma200[n - 1];
+        ctx.font = '600 8px Inter, system-ui, sans-serif';
+        let lx = pad.left + 2;
+        ctx.fillStyle = '#c084fc';
+        const t20 = `SMA20 ${l20 ? l20.toFixed(2) : '—'}`;
+        ctx.fillText(t20, lx, 12); lx += ctx.measureText(t20).width + 8;
+        ctx.fillStyle = '#f59e0b';
+        const t50 = `SMA50 ${l50 ? l50.toFixed(2) : '—'}`;
+        ctx.fillText(t50, lx, 12); lx += ctx.measureText(t50).width + 8;
+        ctx.fillStyle = '#38bdf8';
+        ctx.fillText(`SMA200 ${l200 ? l200.toFixed(2) : '—'}`, lx, 12);
+
+        // Bottom month/date ticks
+        ctx.fillStyle = muted;
+        ctx.font = '500 8px Inter, system-ui, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.fillText(bars[0].time, pad.left, cssH - 4);
+        ctx.textAlign = 'center';
+        ctx.fillText(bars[Math.floor(n / 2)].time, xB(Math.floor(n / 2)), cssH - 4);
+        ctx.textAlign = 'right';
+        ctx.fillText(bars[n - 1].time, xB(n - 1), cssH - 4);
+      }
+
       function renderAutoWatchlist() {
         const countEl = document.getElementById('pl-autowl-count');
         const panel = document.getElementById('pl-auto-wl-panel');
@@ -2893,6 +3094,57 @@
           grid.innerHTML = `<div class="col-span-full rounded-2xl border border-dashed border-slate-200 dark:border-slate-700 py-10 text-center text-sm text-slate-400">No tickers match "<strong>${escapeHtml(q)}</strong>".</div>`;
           return;
         }
+
+        // Sync Cards | Finviz Grid button active styling
+        document.querySelectorAll('.pl-view-btn').forEach(vb => {
+          const active = vb.dataset.plView === (state.plannerViewMode || 'cards');
+          vb.className = `pl-view-btn px-2.5 py-1 rounded-md transition ${active ? 'font-semibold bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm' : 'font-medium text-slate-600 dark:text-slate-400'}`;
+        });
+
+        if (state.plannerViewMode === 'grid') {
+          grid.className = 'grid grid-cols-1 md:grid-cols-2 gap-3';
+          grid.innerHTML = visibleAnalyzed.map(({ item, ta }) => {
+            const dBars = (item.dailyCandles && item.dailyCandles.length >= 20)
+              ? item.dailyCandles
+              : generatePlannerDailyBars(item.symbol, item.side, ta.currPrice);
+            const lastB = dBars[dBars.length - 1];
+            const prevB = dBars[dBars.length - 2] || lastB;
+            const chg = lastB.c - prevB.c;
+            const chgPct = prevB.c > 0 ? (chg / prevB.c) * 100 : 0;
+            const chgCls = chg >= 0 ? 'text-emerald-400' : 'text-rose-400';
+            return `
+              <div data-fv-open="${escapeHtml(item.symbol)}" class="cursor-pointer rounded-xl border border-slate-700/80 bg-[#0b1220] overflow-hidden shadow-sm hover:border-emerald-500/70 transition">
+                <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-[#0f172a] border-b border-slate-800/90 text-xs">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    ${topAPlusMap.has(item.id) ? `<span class="text-[9px] font-black px-1 py-0.5 rounded bg-amber-400 text-slate-950">#${topAPlusMap.get(item.id)}</span>` : ''}
+                    <span class="font-bold text-white tracking-tight">${escapeHtml(item.symbol)}</span>
+                    <span class="text-[9px] font-bold px-1.5 py-0.5 rounded-full whitespace-nowrap ${ta.verdictCls}">${escapeHtml(ta.verdict.replace(' Setup', ''))}</span>
+                    <span class="text-[9px] font-bold px-1 py-0.5 rounded ${ta.htf.mtfLevel === 'full' ? 'bg-emerald-600/90 text-white' : ta.htf.mtfLevel === 'partial' ? 'bg-amber-500/20 text-amber-300' : 'bg-rose-600/90 text-white'}">${escapeHtml(ta.htf.mtfLabel)}</span>
+                  </div>
+                  <div class="font-semibold tabular whitespace-nowrap text-[11px] ${chgCls}">${chg >= 0 ? '+' : ''}${chg.toFixed(2)} (${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(2)}%)</div>
+                </div>
+                <canvas data-fv-canvas="${escapeHtml(item.id)}" class="w-full h-[195px] sm:h-[210px] block"></canvas>
+              </div>`;
+          }).join('');
+
+          visibleAnalyzed.forEach(({ item, ta }) => {
+            const c = grid.querySelector(`canvas[data-fv-canvas="${CSS.escape(item.id)}"]`);
+            const dBars = (item.dailyCandles && item.dailyCandles.length >= 20)
+              ? item.dailyCandles
+              : generatePlannerDailyBars(item.symbol, item.side, ta.currPrice);
+            if (c) drawFinvizGridCanvas(c, item, dBars);
+          });
+          grid.querySelectorAll('[data-fv-open]').forEach(card => {
+            card.addEventListener('click', () => {
+              state.plannerSearch = card.dataset.fvOpen;
+              state.plannerViewMode = 'cards';
+              renderPlanner();
+            });
+          });
+          if (window.lucide) lucide.createIcons();
+          return;
+        }
+        grid.className = 'grid grid-cols-1 xl:grid-cols-2 gap-4';
 
         grid.innerHTML = visibleAnalyzed.map(({ item, mode, ta }) => `
           <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm space-y-3">
@@ -4883,6 +5135,14 @@
             showToast(`Added ${syms.join(', ')} (add API key to load live bars)`);
           }
         });
+        document.querySelectorAll('.pl-view-btn').forEach(vb => {
+          vb.addEventListener('click', () => {
+            state.plannerViewMode = vb.dataset.plView;
+            saveState();
+            renderPlanner();
+          });
+        });
+
         const plSortEl = document.getElementById('pl-sort-select');
         if (plSortEl) {
           plSortEl.addEventListener('change', () => {
