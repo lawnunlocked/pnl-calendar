@@ -5205,15 +5205,27 @@
           };
           btn.disabled = true;
           let ok = 0;
+          const failed = [];
           try {
             for (const item of state.plannerItems) {
-              if (await fetchPlannerBarsForItem(item)) ok++;
+              try {
+                if (await fetchPlannerBarsForItem(item)) ok++;
+              } catch (itemErr) {
+                failed.push(item.symbol);
+              }
             }
             saveState();
             renderPlanner();
-            const msg = `Loaded live ${state.plannerTf} bars for ${ok} ticker(s).`;
-            showPlStatus(msg, false);
-            showToast(msg);
+            if (failed.length) {
+              const skipped = failed.slice(0, 6).join(', ') + (failed.length > 6 ? ` +${failed.length - 6} more` : '');
+              const msg = `Loaded ${ok} ticker(s). Skipped ${failed.length} with no ${state.plannerTf} data: ${skipped}.`;
+              showPlStatus(msg, ok === 0);
+              showToast(msg, ok === 0 ? 'error' : 'info');
+            } else {
+              const msg = `Loaded live ${state.plannerTf} bars for ${ok} ticker(s).`;
+              showPlStatus(msg, false);
+              showToast(msg);
+            }
           } catch (err) {
             const msg = err.message || 'Could not fetch intraday bars.';
             showPlStatus(msg, true);
