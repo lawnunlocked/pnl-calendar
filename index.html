@@ -176,22 +176,22 @@
     <!-- View Tabs & Month Navigation -->
     <section class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-sm overflow-hidden">
       <div class="flex flex-col md:flex-row md:items-center justify-between gap-3 px-4 py-3 border-b border-slate-200 dark:border-slate-800">
-        <!-- Tabs -->
-        <div class="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800/90 p-1 w-full md:w-auto">
-          <button data-tab="calendar" class="tab-btn flex-1 md:flex-none px-3.5 py-1.5 rounded-md text-xs sm:text-sm font-semibold transition bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm">
+        <!-- Tabs (single crisp row on mobile + full labels on desktop) -->
+        <div class="grid grid-cols-5 md:inline-flex gap-0.5 rounded-lg bg-slate-100 dark:bg-slate-800/90 p-1 w-full md:w-auto">
+          <button data-tab="calendar" class="tab-btn px-1 sm:px-3.5 py-1.5 rounded-md text-[11px] sm:text-sm font-semibold whitespace-nowrap text-center transition bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm">
             Calendar
           </button>
-          <button data-tab="analytics" class="tab-btn flex-1 md:flex-none px-3.5 py-1.5 rounded-md text-xs sm:text-sm font-medium transition text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white">
-            Analytics
+          <button data-tab="analytics" class="tab-btn px-1 sm:px-3.5 py-1.5 rounded-md text-[11px] sm:text-sm font-medium whitespace-nowrap text-center transition text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white">
+            <span class="sm:hidden">Stats</span><span class="hidden sm:inline">Analytics</span>
           </button>
-          <button data-tab="ledger" class="tab-btn flex-1 md:flex-none px-3.5 py-1.5 rounded-md text-xs sm:text-sm font-medium transition text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white">
-            Daily Ledger
+          <button data-tab="ledger" class="tab-btn px-1 sm:px-3.5 py-1.5 rounded-md text-[11px] sm:text-sm font-medium whitespace-nowrap text-center transition text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white">
+            <span class="sm:hidden">Ledger</span><span class="hidden sm:inline">Daily Ledger</span>
           </button>
-          <button data-tab="charts" class="tab-btn flex-1 md:flex-none px-3.5 py-1.5 rounded-md text-xs sm:text-sm font-medium transition text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white">
-            Trade Charts
+          <button data-tab="charts" class="tab-btn px-1 sm:px-3.5 py-1.5 rounded-md text-[11px] sm:text-sm font-medium whitespace-nowrap text-center transition text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white">
+            <span class="sm:hidden">Charts</span><span class="hidden sm:inline">Trade Charts</span>
           </button>
-          <button data-tab="planner" class="tab-btn flex-1 md:flex-none px-3.5 py-1.5 rounded-md text-xs sm:text-sm font-medium transition text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white">
-            Setup Plan
+          <button data-tab="planner" class="tab-btn px-1 sm:px-3.5 py-1.5 rounded-md text-[11px] sm:text-sm font-medium whitespace-nowrap text-center transition text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white">
+            <span class="sm:hidden">Setups</span><span class="hidden sm:inline">Setup Plan</span>
           </button>
         </div>
 
@@ -550,6 +550,7 @@
             <button id="btn-pl-search-clear" type="button" class="hidden absolute right-1.5 top-1/2 -translate-y-1/2 h-5 w-5 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-600 text-xs leading-none">&times;</button>
           </div>
           <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+            <button id="btn-pl-toggle-starred" type="button" class="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 font-semibold whitespace-nowrap transition hover:border-amber-400">☆ Watchlist (<span id="pl-starred-count">0</span>)</button>
             <button id="btn-pl-toggle-autowl" type="button" class="h-8 px-2.5 rounded-lg border border-amber-300 dark:border-amber-700/80 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 font-semibold whitespace-nowrap transition hover:bg-amber-100 dark:hover:bg-amber-900/50">★ Auto A+ (<span id="pl-autowl-count">0</span>)</button>
             <button id="btn-pl-prune-avoid" type="button" class="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-slate-600 dark:text-slate-300 hover:text-rose-600 font-medium whitespace-nowrap transition">Prune Avoid</button>
             <button id="btn-pl-prune-below-b" type="button" class="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-amber-50 dark:hover:bg-amber-950/40 text-slate-600 dark:text-slate-300 hover:text-amber-700 font-medium whitespace-nowrap transition">Keep A+/B</button>
@@ -1120,6 +1121,7 @@
         autoWatchlist: [],
         plannerAutoWlOpen: false,
         plannerViewMode: 'cards',
+        plannerOnlyStarred: false,
         charts: { equity: null, drawdown: null, daily: null, weekday: null, frequency: null, grade: null }
       };
 
@@ -3089,9 +3091,22 @@
         window._lastPlAnalyzed = analyzed;
         renderAutoWatchlist();
 
-        const visibleAnalyzed = q ? analyzed.filter(x => x.item.symbol.toUpperCase().includes(q)) : analyzed;
+        const starredCount = state.plannerItems.filter(x => x.starred).length;
+        const starCountEl = document.getElementById('pl-starred-count');
+        if (starCountEl) starCountEl.textContent = String(starredCount);
+        const starFilterBtn = document.getElementById('btn-pl-toggle-starred');
+        if (starFilterBtn) {
+          starFilterBtn.className = `h-8 px-2.5 rounded-lg border font-semibold whitespace-nowrap transition ${state.plannerOnlyStarred ? 'border-amber-400 bg-amber-400 text-slate-950 shadow-sm' : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:border-amber-400'}`;
+          starFilterBtn.innerHTML = `${state.plannerOnlyStarred ? '★' : '☆'} Watchlist (<span id="pl-starred-count">${starredCount}</span>)`;
+        }
+
+        const visibleAnalyzed = analyzed.filter(x => {
+          if (state.plannerOnlyStarred && !x.item.starred) return false;
+          if (q && !x.item.symbol.toUpperCase().includes(q)) return false;
+          return true;
+        });
         if (!visibleAnalyzed.length) {
-          grid.innerHTML = `<div class="col-span-full rounded-2xl border border-dashed border-slate-200 dark:border-slate-700 py-10 text-center text-sm text-slate-400">No tickers match "<strong>${escapeHtml(q)}</strong>".</div>`;
+          grid.innerHTML = `<div class="col-span-full rounded-2xl border border-dashed border-slate-200 dark:border-slate-700 py-10 text-center text-sm text-slate-400">${state.plannerOnlyStarred && !q ? 'No starred tickers yet. Tap the ☆ icon on any Finviz Grid or Setup card to add it to your Watchlist.' : `No tickers match "<strong>${escapeHtml(q)}</strong>".`}</div>`;
           return;
         }
 
@@ -3117,6 +3132,7 @@
                 <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-[#0f172a] border-b border-slate-800/90 text-xs">
                   <div class="flex items-center gap-1.5 min-w-0">
                     ${topAPlusMap.has(item.id) ? `<span class="text-[9px] font-black px-1 py-0.5 rounded bg-amber-400 text-slate-950">#${topAPlusMap.get(item.id)}</span>` : ''}
+                    <button type="button" data-fv-star="${escapeHtml(item.id)}" aria-label="Toggle watchlist star" class="text-sm leading-none transition ${item.starred ? 'text-amber-400 scale-110' : 'text-slate-500 hover:text-amber-300'}">${item.starred ? '★' : '☆'}</button>
                     <span class="font-bold text-white tracking-tight">${escapeHtml(item.symbol)}</span>
                     <span class="text-[9px] font-bold px-1.5 py-0.5 rounded-full whitespace-nowrap ${ta.verdictCls}">${escapeHtml(ta.verdict.replace(' Setup', ''))}</span>
                     <span class="text-[9px] font-bold px-1 py-0.5 rounded ${ta.htf.mtfLevel === 'full' ? 'bg-emerald-600/90 text-white' : ta.htf.mtfLevel === 'partial' ? 'bg-amber-500/20 text-amber-300' : 'bg-rose-600/90 text-white'}">${escapeHtml(ta.htf.mtfLabel)}</span>
@@ -3133,6 +3149,16 @@
               ? item.dailyCandles
               : generatePlannerDailyBars(item.symbol, item.side, ta.currPrice);
             if (c) drawFinvizGridCanvas(c, item, dBars);
+          });
+          grid.querySelectorAll('button[data-fv-star]').forEach(sb => {
+            sb.addEventListener('click', e => {
+              e.stopPropagation();
+              const target = state.plannerItems.find(x => x.id === sb.dataset.fvStar);
+              if (!target) return;
+              target.starred = !target.starred;
+              saveState();
+              renderPlanner();
+            });
           });
           grid.querySelectorAll('[data-fv-open]').forEach(card => {
             card.addEventListener('click', () => {
@@ -3157,6 +3183,7 @@
                 <span class="text-[10px] font-bold px-2 py-0.5 rounded-full whitespace-nowrap ${ta.verdictCls}">${ta.verdict} (${ta.score})</span>
               </div>
               <div class="flex items-center gap-1 shrink-0">
+                <button type="button" data-pl-star="${escapeHtml(item.id)}" aria-label="Toggle watchlist star" class="h-7 w-7 rounded-lg hover:bg-amber-50 dark:hover:bg-amber-950/40 text-sm leading-none inline-flex items-center justify-center transition ${item.starred ? 'text-amber-400' : 'text-slate-400 hover:text-amber-400'}">${item.starred ? '★' : '☆'}</button>
                 <button type="button" data-pl-to-chart="${escapeHtml(item.id)}" class="h-7 px-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap transition">Chart</button>
                 <button type="button" data-pl-del="${escapeHtml(item.id)}" aria-label="Remove setup" class="h-7 w-7 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/50 text-slate-400 hover:text-rose-600 inline-flex items-center justify-center transition">&times;</button>
               </div>
@@ -3245,6 +3272,13 @@
               saveState();
               renderPlanner();
             });
+          });
+
+          const starBtn = grid.querySelector(`button[data-pl-star="${CSS.escape(item.id)}"]`);
+          if (starBtn) starBtn.addEventListener('click', () => {
+            item.starred = !item.starred;
+            saveState();
+            renderPlanner();
           });
 
           const catBtn = grid.querySelector(`button[data-pl-cat="${CSS.escape(item.id)}"]`);
@@ -5068,6 +5102,10 @@
         });
         document.getElementById('btn-pl-search-clear')?.addEventListener('click', () => {
           state.plannerSearch = '';
+          renderPlanner();
+        });
+        document.getElementById('btn-pl-toggle-starred')?.addEventListener('click', () => {
+          state.plannerOnlyStarred = !state.plannerOnlyStarred;
           renderPlanner();
         });
         document.getElementById('btn-pl-toggle-autowl')?.addEventListener('click', () => {
