@@ -2236,8 +2236,11 @@
         const s1 = belowSup[0]?.price || sessionLow;
 
         // 4. Relative volume + intraday structure (higher lows / lower highs)
+        // Guard against incomplete live opening bar crushing RVOL (<0.85x) on market open
         const avgVol = bars.reduce((a, b) => a + (b.v || 0), 0) / Math.max(1, n);
-        const recentVol = bars.slice(-3).reduce((a, b) => a + (b.v || 0), 0) / Math.min(3, n);
+        const lastBarIncomplete = !isDailyView && n >= 6 && (bars[n - 1].v || 0) < avgVol * 0.25 && (bars[n - 2].v || 0) >= avgVol * 0.5;
+        const rvolPool = lastBarIncomplete ? bars.slice(-4, -1) : bars.slice(-3);
+        const recentVol = rvolPool.reduce((a, b) => a + (b.v || 0), 0) / Math.max(1, rvolPool.length);
         const rvol = avgVol > 0 ? recentVol / avgVol : 1;
 
         const half = Math.max(3, Math.floor(n / 2));
@@ -2409,7 +2412,7 @@
           reasons.push(`Price is on the wrong side of OHLC/4 AVWAP (${distVwapPct >= 0 ? '+' : ''}${distVwapPct.toFixed(2)}%).`);
         }
 
-        // Metric 6: Higher-Timeframe Daily Trend
+        // Metric 6: Higher-Timeframe Daily Trend + Daily EMA20 Extension Gate
         if (htf.trendAlign === 'aligned') {
           score += 10; factors.push({ label: 'HTF', delta: 10 });
           reasons.push(`Daily ${htf.trend} aligned (EMA20 $${htf.ema20.toFixed(2)} / EMA50 $${htf.ema50.toFixed(2)}).`);
@@ -2419,6 +2422,14 @@
         } else {
           score -= 16; factors.push({ label: 'HTF', delta: -16 });
           reasons.push(`Fighting Daily ${htf.trend} — counter-trend entries carry lower follow-through.`);
+        }
+        const dailyEma20ExtPct = htf.ema20 > 0 ? ((currPrice - htf.ema20) / htf.ema20) * 100 : 0;
+        const isDailyExtended = (isLong && dailyEma20ExtPct > 12) || (!isLong && dailyEma20ExtPct < -12);
+        if (isDailyExtended) {
+          score -= 14;
+          factors.push({ label: `D-Ext ${dailyEma20ExtPct > 0 ? '+' : ''}${dailyEma20ExtPct.toFixed(0)}%`, delta: -14 });
+          failedGates.push(`Daily Extended (${dailyEma20ExtPct > 0 ? '+' : ''}${dailyEma20ExtPct.toFixed(1)}% vs EMA20)`);
+          reasons.push(`Stretched ${dailyEma20ExtPct > 0 ? '+' : ''}${dailyEma20ExtPct.toFixed(1)}% from Daily EMA20 ($${htf.ema20.toFixed(2)}) — wait for pullback/base before A+ entry.`);
         }
 
         // Metric 7: Overhead Room / ≥2R Payoff Gate
@@ -2436,6 +2447,29 @@
           reasons.push(`Blocked: Daily ${isLong ? 'resistance' : 'support'} sits just ${htf.roomR.toFixed(1)}R away ($${htf.nextWall.toFixed(2)}).`);
         }
 
+        // Combine Daily MTF quality WITH live Intraday confirmation FIRST so A+ verdict reads the FINAL MTF status!
+        const intraAvwapOk = isLong ? (currPrice > vwap) : (currPrice < vwap);
+        const intraStructOk = isLong ? hasHigherLows : hasLowerHighs;
+        if (htf.dailyClash) {
+          htf.mtfLevel = 'clash';
+          htf.mtfLabel = 'Daily Clash';
+        } else if (htf.dailyFullOk && intraAvwapOk && intraStructOk && !isDailyExtended) {
+          htf.mtfLevel = 'full';
+          htf.mtfLabel = 'MTF Full';
+        } else {
+          htf.mtfLevel = 'partial';
+          htf.mtfLabel = 'MTF Partial';
+          const misses = [];
+          if (!htf.strictStackOk) misses.push('EMA stack');
+          if (!htf.ema20SlopeOk) misses.push('EMA20 slope');
+          if (!htf.rangePosOk) misses.push('20D range pos');
+          if (!htf.dailyStructOk) misses.push('Daily HL/LH');
+          if (isDailyExtended) misses.push('Daily ext >12%');
+          if (!intraAvwapOk) misses.push('below AVWAP');
+          if (!intraStructOk) misses.push('intraday HL/LH');
+          if (misses.length) reasons.push(`MTF degraded to Partial (missed: ${misses.slice(0, 3).join(', ')}).`);
+        }
+
         score = Math.max(0, Math.min(100, score));
         const hasGateBlock = failedGates.length > 0;
         const hasEventAnchor = /gap|event/i.test(avwap.anchorReason || '');
@@ -2443,8 +2477,7 @@
         const hasCatalyst = Boolean(manualCatalyst) || hasAutoCatalyst;
         const catalystLabel = manualCatalyst ? 'News/Cat' : hasEventAnchor ? 'Gap Event' : (rvol >= 2.0 ? 'Vol Shock' : '');
 
-        // Elite A+ Requirements (significantly narrows A+ list):
-        // Score >= 88 + zero failed gates + MTF Full (stable uptrend) + RVOL >= 1.35 + Catalyst/Event
+        // Elite A+ Requirements (strictly enforced AFTER final MTF check + Daily extension gate):
         const aPlusMisses = [];
         if (htf.mtfLevel !== 'full') aPlusMisses.push('MTF Full');
         if (rvol < 1.35) aPlusMisses.push('RVOL ≥1.35×');
@@ -2466,29 +2499,6 @@
         } else {
           verdict = 'Avoid';
           verdictCls = 'bg-rose-600 text-white';
-        }
-
-        // Combine Daily MTF quality WITH live Intraday confirmation!
-        // Even a strong Daily chart degrades from MTF Full -> MTF Partial if intraday is fighting AVWAP or structure.
-        const intraAvwapOk = isLong ? (currPrice > vwap) : (currPrice < vwap);
-        const intraStructOk = isLong ? hasHigherLows : hasLowerHighs;
-        if (htf.dailyClash) {
-          htf.mtfLevel = 'clash';
-          htf.mtfLabel = 'Daily Clash';
-        } else if (htf.dailyFullOk && intraAvwapOk && intraStructOk) {
-          htf.mtfLevel = 'full';
-          htf.mtfLabel = 'MTF Full';
-        } else {
-          htf.mtfLevel = 'partial';
-          htf.mtfLabel = 'MTF Partial';
-          const misses = [];
-          if (!htf.strictStackOk) misses.push('EMA stack');
-          if (!htf.ema20SlopeOk) misses.push('EMA20 slope');
-          if (!htf.rangePosOk) misses.push('20D range pos');
-          if (!htf.dailyStructOk) misses.push('Daily HL/LH');
-          if (!intraAvwapOk) misses.push('below AVWAP');
-          if (!intraStructOk) misses.push('intraday HL/LH');
-          if (misses.length) reasons.push(`MTF degraded to Partial (missed: ${misses.slice(0, 3).join(', ')}).`);
         }
 
         // Multi-Timeframe Focus Priority Score for #1/#2/#3 ranking (keeps core grading scale intact):
@@ -2758,7 +2768,7 @@
 
       // Finviz-style zoomed-out Daily chart: SMA20 (purple), SMA50 (orange), SMA200 (blue),
       // auto-detected diagonal S/R trendlines, volume histogram, and yellow right-axis last price tag.
-      function drawFinvizGridCanvas(canvas, item, dailyBars) {
+      function drawFinvizGridCanvas(canvas, item, dailyBars, tfLabel = '1D') {
         const dpr = window.devicePixelRatio || 1;
         const cssW = canvas.clientWidth || 380;
         const cssH = canvas.clientHeight || 200;
@@ -2929,6 +2939,11 @@
         ctx.fillText(t50, lx, 12); lx += ctx.measureText(t50).width + 8;
         ctx.fillStyle = '#38bdf8';
         ctx.fillText(`SMA200 ${l200 ? l200.toFixed(2) : '—'}`, lx, 12);
+        // Timeframe badge top-right
+        ctx.fillStyle = '#94a3b8';
+        ctx.textAlign = 'right';
+        ctx.font = '700 8px Inter, system-ui, sans-serif';
+        ctx.fillText(tfLabel === '1D' ? 'DAILY' : tfLabel.toUpperCase(), pad.left + plotW + pad.right - 6, 12);
 
         // Bottom month/date ticks
         ctx.fillStyle = muted;
@@ -3148,7 +3163,13 @@
             const dBars = (item.dailyCandles && item.dailyCandles.length >= 20)
               ? item.dailyCandles
               : generatePlannerDailyBars(item.symbol, item.side, ta.currPrice);
-            if (c) drawFinvizGridCanvas(c, item, dBars);
+            const gridBars = (state.plannerTf !== '1D' && item.candles && item.candles.length >= 10)
+              ? item.candles
+              : dBars;
+            const gridTf = (state.plannerTf !== '1D' && item.candles && item.candles.length >= 10)
+              ? state.plannerTf
+              : '1D';
+            if (c) drawFinvizGridCanvas(c, item, gridBars, gridTf);
           });
           grid.querySelectorAll('button[data-fv-star]').forEach(sb => {
             sb.addEventListener('click', e => {
