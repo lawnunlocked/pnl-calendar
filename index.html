@@ -401,6 +401,26 @@
             </table>
           </div>
         </div>
+
+        <!-- Context Alignment Edge (Theme · Sentiment · Regime) -->
+        <div class="rounded-xl border border-slate-200 dark:border-slate-800 p-4 bg-slate-50/40 dark:bg-slate-950/40 overflow-x-auto">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <h3 class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Context Alignment Edge (Theme · Sentiment · Regime)</h3>
+            <span class="text-[11px] text-slate-400">Separates bad entries from bad market environments</span>
+          </div>
+          <table class="w-full text-xs text-left">
+            <thead>
+              <tr class="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
+                <th class="py-2 pr-2 font-medium">Environment</th>
+                <th class="py-2 px-2 font-medium text-right">Days</th>
+                <th class="py-2 px-2 font-medium text-right">Win %</th>
+                <th class="py-2 px-2 font-medium text-right">Avg P&amp;L</th>
+                <th class="py-2 pl-2 font-medium text-right">Net P&amp;L</th>
+              </tr>
+            </thead>
+            <tbody id="context-table-body" class="divide-y divide-slate-100 dark:divide-slate-800/80 tabular"></tbody>
+          </table>
+        </div>
       </div>
 
       <!-- TAB 3: DAILY LEDGER VIEW -->
@@ -415,6 +435,13 @@
               <option value="all">All Days</option>
               <option value="win">Winning Days</option>
               <option value="loss">Losing Days</option>
+            </select>
+            <select id="ledger-context-filter" class="h-9 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 text-xs sm:text-sm">
+              <option value="all">All Context</option>
+              <option value="aligned">Aligned (5–6)</option>
+              <option value="mixed">Mixed (3–4)</option>
+              <option value="low">Low (0–2)</option>
+              <option value="unscored">Unscored</option>
             </select>
             <select id="ledger-scope-filter" class="h-9 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2.5 text-xs sm:text-sm">
               <option value="month">Selected Month</option>
@@ -435,6 +462,7 @@
                 <th class="py-2.5 px-3 font-semibold text-right">Net P&amp;L</th>
                 <th class="py-2.5 px-3 font-semibold text-right">R</th>
                 <th class="py-2.5 px-3 font-semibold text-center">Grade</th>
+                <th class="py-2.5 px-3 font-semibold text-center">Context</th>
                 <th class="py-2.5 px-3 font-semibold text-center">Trades</th>
                 <th class="py-2.5 px-3 font-semibold">Tickers</th>
                 <th class="py-2.5 px-3 font-semibold">Notes</th>
@@ -671,6 +699,87 @@
             <div id="entry-mistake-pills" class="flex flex-wrap gap-1.5"></div>
           </div>
         </div>
+
+        <!-- Context Filter (Theme, Sentiment, Regime) -->
+        <details id="entry-ctx-details" class="rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/40 px-3 py-2.5">
+          <summary class="flex items-center justify-between cursor-pointer list-none select-none text-xs font-semibold text-slate-700 dark:text-slate-200">
+            <span class="inline-flex items-center gap-2">
+              <input type="checkbox" id="entry-ctx-enabled" class="h-3.5 w-3.5 rounded accent-emerald-600" onclick="event.stopPropagation()" />
+              <span>Context Filter (Theme · Sentiment · Regime)</span>
+            </span>
+            <span id="entry-ctx-score-badge" class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300">Unscored</span>
+          </summary>
+          <div class="mt-3 space-y-2.5 text-[11px]">
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-700/70">
+              <div class="sm:col-span-2 flex items-center justify-between gap-2">
+                <span class="font-bold text-slate-700 dark:text-slate-200">Theme</span>
+                <select id="ctx-theme-status" class="h-7 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 font-semibold">
+                  <option value="pass">Pass (2)</option>
+                  <option value="caution" selected>Caution (1)</option>
+                  <option value="reject">Reject (0)</option>
+                </select>
+              </div>
+              <input id="ctx-theme-tag" type="text" placeholder="Tag (e.g., AI Power, Defense)" class="h-7 px-2 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950" />
+              <select id="ctx-theme-rs" class="h-7 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2">
+                <option value="leading">RS Leading</option>
+                <option value="inline" selected>RS Inline</option>
+                <option value="lagging">RS Lagging</option>
+              </select>
+              <label class="sm:col-span-2 inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+                <input id="ctx-theme-peer" type="checkbox" class="h-3.5 w-3.5 rounded accent-emerald-600" />
+                Peer basket confirmed
+              </label>
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-700/70">
+              <div class="sm:col-span-2 flex items-center justify-between gap-2">
+                <span class="font-bold text-slate-700 dark:text-slate-200">Sentiment</span>
+                <select id="ctx-sent-status" class="h-7 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 font-semibold">
+                  <option value="pass">Pass (2)</option>
+                  <option value="caution" selected>Caution (1)</option>
+                  <option value="reject">Reject (0)</option>
+                </select>
+              </div>
+              <select id="ctx-sent-earnings" class="h-7 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2">
+                <option value="none" selected>Earnings: None</option>
+                <option value="gap_and_hold">Gap &amp; Hold</option>
+                <option value="neutral">Neutral</option>
+                <option value="fade">Fade</option>
+              </select>
+              <select id="ctx-sent-rev" class="h-7 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2">
+                <option value="up">Revisions Up</option>
+                <option value="flat" selected>Revisions Flat</option>
+                <option value="down">Revisions Down</option>
+              </select>
+              <input id="ctx-sent-si" type="text" placeholder="Short interest note (optional)" class="sm:col-span-2 h-7 px-2 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950" />
+            </div>
+
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-700/70">
+              <div class="sm:col-span-2 flex items-center justify-between gap-2">
+                <span class="font-bold text-slate-700 dark:text-slate-200">Regime</span>
+                <select id="ctx-reg-status" class="h-7 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2 font-semibold">
+                  <option value="pass">Pass (2)</option>
+                  <option value="caution" selected>Caution (1)</option>
+                  <option value="reject">Reject (0)</option>
+                </select>
+              </div>
+              <select id="ctx-reg-trend" class="h-7 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2">
+                <option value="uptrend">Index Uptrend</option>
+                <option value="chop" selected>Index Chop</option>
+                <option value="downtrend">Index Downtrend</option>
+              </select>
+              <select id="ctx-reg-vol" class="h-7 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-2">
+                <option value="low_vol" selected>Low Vol</option>
+                <option value="rising_vol">Rising Vol</option>
+                <option value="post_spike">Post Spike</option>
+              </select>
+              <label class="sm:col-span-2 inline-flex items-center gap-1.5 text-slate-600 dark:text-slate-300">
+                <input id="ctx-reg-macro" type="checkbox" class="h-3.5 w-3.5 rounded accent-rose-600" />
+                Macro headwind active
+              </label>
+            </div>
+          </div>
+        </details>
 
         <div>
           <label for="entry-notes" class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">Journal Notes</label>
@@ -1097,6 +1206,8 @@
         chartScope: 'month', // 'month' | 'all'
         ledgerSearch: '',
         ledgerOutcome: 'all',
+        ledgerContext: 'all',
+        openCtxCardId: null,
         ledgerScope: 'month',
         tcTimeframe: '5m',
         tcSearch: '',
@@ -1205,6 +1316,66 @@
         const unit = (Number(entryOrDay.risk1R) > 0) ? Number(entryOrDay.risk1R) : (Number(state.ruleDefaultR) || 250);
         const net = entryOrDay.net !== undefined ? Number(entryOrDay.net) : netOf(entryOrDay);
         return unit > 0 ? net / unit : 0;
+      }
+
+      // === Context Filter Layer (Theme, Sentiment, Regime) ===
+      function defaultContext() {
+        return {
+          theme: { status: 'caution', tag: '', peerBasketConfirmed: false, rsLeadership: 'inline' },
+          sentiment: { status: 'caution', earningsReaction: 'none', revisionTrend: 'flat', shortInterestNote: '' },
+          regime: { status: 'caution', indexTrend: 'chop', volRegime: 'low_vol', macroHeadwind: false },
+          alignmentScore: 3
+        };
+      }
+      function statusPts(s) { return s === 'pass' ? 2 : (s === 'caution' ? 1 : 0); }
+      function calcContextScore(ctx) {
+        if (!ctx) return 0;
+        return statusPts(ctx.theme && ctx.theme.status) +
+               statusPts(ctx.sentiment && ctx.sentiment.status) +
+               statusPts(ctx.regime && ctx.regime.status);
+      }
+      function normalizeContext(raw) {
+        const d = defaultContext();
+        if (!raw || typeof raw !== 'object') return d;
+        const t = raw.theme || {};
+        const s = raw.sentiment || {};
+        const r = raw.regime || {};
+        const out = {
+          theme: {
+            status: ['pass', 'caution', 'reject'].includes(t.status) ? t.status : 'caution',
+            tag: String(t.tag || '').trim(),
+            peerBasketConfirmed: Boolean(t.peerBasketConfirmed),
+            rsLeadership: ['leading', 'inline', 'lagging'].includes(t.rsLeadership) ? t.rsLeadership : 'inline'
+          },
+          sentiment: {
+            status: ['pass', 'caution', 'reject'].includes(s.status) ? s.status : 'caution',
+            earningsReaction: ['gap_and_hold', 'fade', 'neutral', 'none'].includes(s.earningsReaction) ? s.earningsReaction : 'none',
+            revisionTrend: ['up', 'flat', 'down'].includes(s.revisionTrend) ? s.revisionTrend : 'flat',
+            shortInterestNote: String(s.shortInterestNote || '').trim()
+          },
+          regime: {
+            status: ['pass', 'caution', 'reject'].includes(r.status) ? r.status : 'caution',
+            indexTrend: ['uptrend', 'chop', 'downtrend'].includes(r.indexTrend) ? r.indexTrend : 'chop',
+            volRegime: ['low_vol', 'rising_vol', 'post_spike'].includes(r.volRegime) ? r.volRegime : 'low_vol',
+            macroHeadwind: Boolean(r.macroHeadwind)
+          },
+          alignmentScore: 0
+        };
+        out.alignmentScore = calcContextScore(out);
+        return out;
+      }
+      function hasScoredContext(obj) {
+        return Boolean(obj && obj.context && typeof obj.context.alignmentScore === 'number');
+      }
+      function contextBadgeCls(score) {
+        if (score >= 5) return 'bg-emerald-600 text-white';
+        if (score >= 3) return 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300';
+        return 'bg-rose-600 text-white';
+      }
+      function contextBucket(score) {
+        if (score >= 5) return 'aligned';
+        if (score >= 3) return 'mixed';
+        return 'low';
       }
 
       function gradeBadgeCls(g) {
@@ -3132,6 +3303,7 @@
                     <span class="text-[9px] font-bold px-1.5 py-0.5 rounded-full whitespace-nowrap ${ta.verdictCls}">${escapeHtml(ta.verdict.replace(' Setup', ''))}</span>
                     <span class="text-[9px] font-bold px-1 py-0.5 rounded bg-slate-800 text-sky-300 whitespace-nowrap">ADR ${ta.adrPct.toFixed(1)}%</span>
                     <span class="text-[9px] font-bold px-1 py-0.5 rounded whitespace-nowrap ${ta.rsRank >= 80 ? 'bg-emerald-600/80 text-white' : ta.rsRank <= 25 ? 'bg-rose-700/80 text-white' : 'bg-slate-800 text-slate-300'}">RS ${ta.rsRank}</span>
+                    ${hasScoredContext(item) ? `<span class="text-[9px] font-bold px-1 py-0.5 rounded whitespace-nowrap ${contextBadgeCls(item.context.alignmentScore)}">CTX ${item.context.alignmentScore}/6</span>` : ''}
                   </div>
                   <div class="font-semibold tabular whitespace-nowrap text-[11px] ${chgCls}">${chg >= 0 ? '+' : ''}${chg.toFixed(2)} (${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(2)}%)</div>
                 </div>
@@ -3199,9 +3371,52 @@
               </div>
               <div class="flex items-center gap-1.5">
                 <button type="button" data-pl-cat="${escapeHtml(item.id)}" title="Flag confirmed news/earnings/catalyst" class="h-6 px-2 rounded-md border text-[10px] font-semibold transition ${item.hasCatalyst ? 'border-amber-400 bg-amber-100 text-amber-900 dark:bg-amber-950/70 dark:text-amber-300 dark:border-amber-700' : (ta.catalystLabel ? 'border-emerald-300 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800' : 'border-slate-200 dark:border-slate-700 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200')}">${item.hasCatalyst ? '★ Catalyst' : (ta.catalystLabel ? `★ ${ta.catalystLabel}` : '+ Cat')}</button>
+                <button type="button" data-pl-ctx="${escapeHtml(item.id)}" title="Score Theme, Sentiment & Regime context" class="h-6 px-2 rounded-md border text-[10px] font-bold transition ${hasScoredContext(item) ? contextBadgeCls(item.context.alignmentScore) + ' border-transparent' : 'border-slate-200 dark:border-slate-700 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200'}">${hasScoredContext(item) ? `CTX ${item.context.alignmentScore}/6` : '+ Ctx'}</button>
                 <span class="text-[11px] font-semibold text-slate-500 dark:text-slate-400 tabular">Size: <strong class="text-slate-900 dark:text-white">${ta.shares} sh</strong> ($${Math.round(ta.posValue).toLocaleString()})${ta.cashCapped ? ' <span class="text-[9px] font-bold text-amber-600 dark:text-amber-400">CAP</span>' : ''}</span>
               </div>
             </div>
+
+            ${state.openCtxCardId === item.id ? (() => {
+              const sc = normalizeContext(item.context);
+              return `
+              <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-800/60 p-2.5 space-y-2 text-[10px]">
+                <div class="flex items-center justify-between">
+                  <span class="font-bold uppercase tracking-wide text-slate-600 dark:text-slate-300">Context Filter (0–6)</span>
+                  <span class="px-1.5 py-0.5 rounded-full font-bold ${contextBadgeCls(sc.alignmentScore)}">${sc.alignmentScore}/6</span>
+                </div>
+                <div class="grid grid-cols-3 gap-1.5">
+                  <label class="space-y-0.5"><span class="text-slate-500 dark:text-slate-400 font-semibold">Theme</span>
+                    <select data-pl-ctx-field="theme.status" data-pl-id="${escapeHtml(item.id)}" class="w-full h-7 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1 font-semibold">
+                      <option value="pass" ${sc.theme.status === 'pass' ? 'selected' : ''}>Pass (2)</option>
+                      <option value="caution" ${sc.theme.status === 'caution' ? 'selected' : ''}>Caution (1)</option>
+                      <option value="reject" ${sc.theme.status === 'reject' ? 'selected' : ''}>Reject (0)</option>
+                    </select>
+                  </label>
+                  <label class="space-y-0.5"><span class="text-slate-500 dark:text-slate-400 font-semibold">Sentiment</span>
+                    <select data-pl-ctx-field="sentiment.status" data-pl-id="${escapeHtml(item.id)}" class="w-full h-7 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1 font-semibold">
+                      <option value="pass" ${sc.sentiment.status === 'pass' ? 'selected' : ''}>Pass (2)</option>
+                      <option value="caution" ${sc.sentiment.status === 'caution' ? 'selected' : ''}>Caution (1)</option>
+                      <option value="reject" ${sc.sentiment.status === 'reject' ? 'selected' : ''}>Reject (0)</option>
+                    </select>
+                  </label>
+                  <label class="space-y-0.5"><span class="text-slate-500 dark:text-slate-400 font-semibold">Regime</span>
+                    <select data-pl-ctx-field="regime.status" data-pl-id="${escapeHtml(item.id)}" class="w-full h-7 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1 font-semibold">
+                      <option value="pass" ${sc.regime.status === 'pass' ? 'selected' : ''}>Pass (2)</option>
+                      <option value="caution" ${sc.regime.status === 'caution' ? 'selected' : ''}>Caution (1)</option>
+                      <option value="reject" ${sc.regime.status === 'reject' ? 'selected' : ''}>Reject (0)</option>
+                    </select>
+                  </label>
+                </div>
+                <div class="grid grid-cols-2 gap-1.5">
+                  <input type="text" data-pl-ctx-field="theme.tag" data-pl-id="${escapeHtml(item.id)}" value="${escapeHtml(sc.theme.tag)}" placeholder="Theme tag (AI Power…)" class="h-7 px-2 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900" />
+                  <select data-pl-ctx-field="regime.indexTrend" data-pl-id="${escapeHtml(item.id)}" class="h-7 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5">
+                    <option value="uptrend" ${sc.regime.indexTrend === 'uptrend' ? 'selected' : ''}>Index Uptrend</option>
+                    <option value="chop" ${sc.regime.indexTrend === 'chop' ? 'selected' : ''}>Index Chop</option>
+                    <option value="downtrend" ${sc.regime.indexTrend === 'downtrend' ? 'selected' : ''}>Index Downtrend</option>
+                  </select>
+                </div>
+              </div>`;
+            })() : ''}
 
             ${!(item.candles && item.candles.length >= 6 && item.tf === tf) ? `
             <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-amber-300/80 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 text-[10px] sm:text-[11px] text-amber-800 dark:text-amber-300">
@@ -3288,6 +3503,23 @@
             item.hasCatalyst = !item.hasCatalyst;
             saveState();
             renderPlanner();
+          });
+
+          const ctxBtn = grid.querySelector(`button[data-pl-ctx="${CSS.escape(item.id)}"]`);
+          if (ctxBtn) ctxBtn.addEventListener('click', () => {
+            state.openCtxCardId = state.openCtxCardId === item.id ? null : item.id;
+            renderPlanner();
+          });
+          grid.querySelectorAll(`[data-pl-ctx-field][data-pl-id="${CSS.escape(item.id)}"]`).forEach(el => {
+            el.addEventListener('change', () => {
+              const ctx = normalizeContext(item.context);
+              const [grp, key] = el.dataset.plCtxField.split('.');
+              ctx[grp][key] = el.value;
+              ctx.alignmentScore = calcContextScore(ctx);
+              item.context = ctx;
+              saveState();
+              renderPlanner();
+            });
           });
 
           const delBtn = grid.querySelector(`button[data-pl-del="${CSS.escape(item.id)}"]`);
@@ -4086,6 +4318,40 @@
             tickerStats[t].total += d.net;
           });
         });
+        // 5. Context Alignment Edge table
+        const ctxBody = document.getElementById('context-table-body');
+        if (ctxBody) {
+          const buckets = {
+            aligned: { label: 'Aligned (5–6)', days: 0, wins: 0, total: 0, cls: 'text-emerald-600 dark:text-emerald-400' },
+            mixed: { label: 'Mixed (3–4)', days: 0, wins: 0, total: 0, cls: 'text-amber-600 dark:text-amber-400' },
+            low: { label: 'Fighting Tape (0–2)', days: 0, wins: 0, total: 0, cls: 'text-rose-600 dark:text-rose-400' },
+            unscored: { label: 'Unscored', days: 0, wins: 0, total: 0, cls: 'text-slate-500 dark:text-slate-400' }
+          };
+          days.forEach(d => {
+            const scoredEntries = d.entries.filter(hasScoredContext);
+            let bKey = 'unscored';
+            if (scoredEntries.length) {
+              const avgScore = scoredEntries.reduce((a, e) => a + e.context.alignmentScore, 0) / scoredEntries.length;
+              bKey = contextBucket(Math.round(avgScore));
+            }
+            const bk = buckets[bKey];
+            bk.days += 1;
+            if (d.net > 0) bk.wins += 1;
+            bk.total += d.net;
+          });
+          const rows = Object.values(buckets).filter(b => b.days > 0);
+          ctxBody.innerHTML = rows.length
+            ? rows.map(b => `
+                <tr>
+                  <td class="py-2 pr-2 font-semibold ${b.cls}">${b.label}</td>
+                  <td class="py-2 px-2 text-right text-slate-600 dark:text-slate-300">${b.days}</td>
+                  <td class="py-2 px-2 text-right text-slate-600 dark:text-slate-300">${((b.wins / b.days) * 100).toFixed(0)}%</td>
+                  <td class="py-2 px-2 text-right ${b.total / b.days >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}">${fmtCurrency(b.total / b.days)}</td>
+                  <td class="py-2 pl-2 text-right font-semibold ${b.total >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}">${fmtCurrency(b.total)}</td>
+                </tr>`).join('')
+            : '<tr><td colspan="5" class="py-6 text-center text-slate-400">Score context on any logged day to compare edge by market environment.</td></tr>';
+        }
+
         const sortedTickers = Object.values(tickerStats).sort((a, b) => b.days - a.days || b.total - a.total).slice(0, 8);
         const tbody = document.getElementById('ticker-table-body');
         if (sortedTickers.length === 0) {
@@ -4109,6 +4375,11 @@
           const n = netOf(e);
           if (state.ledgerOutcome === 'win' && n <= 0) return false;
           if (state.ledgerOutcome === 'loss' && n >= 0) return false;
+          if (state.ledgerContext && state.ledgerContext !== 'all') {
+            const scored = hasScoredContext(e);
+            if (state.ledgerContext === 'unscored' && scored) return false;
+            if (state.ledgerContext !== 'unscored' && (!scored || contextBucket(e.context.alignmentScore) !== state.ledgerContext)) return false;
+          }
           if (q) {
             const hay = `${e.date} ${e.account} ${e.tickers || ''} ${e.notes || ''}`.toLowerCase();
             if (!hay.includes(q)) return false;
@@ -4118,7 +4389,7 @@
 
         const body = document.getElementById('ledger-body');
         if (!filtered.length) {
-          body.innerHTML = '<tr><td colspan="12" class="py-10 text-center text-slate-400">No matching entries found.</td></tr>';
+          body.innerHTML = '<tr><td colspan="13" class="py-10 text-center text-slate-400">No matching entries found.</td></tr>';
           return;
         }
 
@@ -4135,6 +4406,7 @@
               <td class="py-2.5 px-3 text-right font-bold whitespace-nowrap ${c}">${fmtCurrency(net)}</td>
               <td class="py-2.5 px-3 text-right font-semibold whitespace-nowrap ${c}">${rOf(e) >= 0 ? '+' : ''}${rOf(e).toFixed(2)}R</td>
               <td class="py-2.5 px-3 text-center">${e.grade ? `<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-bold ${gradeBadgeCls(e.grade)}">${escapeHtml(e.grade)}</span>` : '<span class="text-slate-400">—</span>'}</td>
+              <td class="py-2.5 px-3 text-center">${hasScoredContext(e) ? `<span title="${escapeHtml((e.context.theme && e.context.theme.tag) || 'Scored context')}" class="inline-flex items-center px-1.5 py-0.5 rounded text-[11px] font-bold ${contextBadgeCls(e.context.alignmentScore)}">${e.context.alignmentScore}/6</span>` : '<span class="text-slate-400">—</span>'}</td>
               <td class="py-2.5 px-3 text-center">${Number(e.trades) || 0}</td>
               <td class="py-2.5 px-3 font-medium text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">${escapeHtml(e.tickers || '—')}</td>
               <td class="py-2.5 px-3 text-xs text-slate-500 dark:text-slate-400 max-w-[220px] truncate" title="${escapeHtml(e.notes || '')}">${escapeHtml(e.notes || '—')}</td>
@@ -4192,6 +4464,24 @@
           const g = b.dataset.gradePill;
           state.activeEntryGrade = state.activeEntryGrade === g ? '' : g;
           renderEntryGradePills();
+        // Populate Context Filter fields
+        const ctxEnabled = hasScoredContext(existing);
+        const ctx = normalizeContext(existing && existing.context);
+        document.getElementById('entry-ctx-enabled').checked = ctxEnabled;
+        document.getElementById('ctx-theme-status').value = ctx.theme.status;
+        document.getElementById('ctx-theme-tag').value = ctx.theme.tag;
+        document.getElementById('ctx-theme-rs').value = ctx.theme.rsLeadership;
+        document.getElementById('ctx-theme-peer').checked = ctx.theme.peerBasketConfirmed;
+        document.getElementById('ctx-sent-status').value = ctx.sentiment.status;
+        document.getElementById('ctx-sent-earnings').value = ctx.sentiment.earningsReaction;
+        document.getElementById('ctx-sent-rev').value = ctx.sentiment.revisionTrend;
+        document.getElementById('ctx-sent-si').value = ctx.sentiment.shortInterestNote;
+        document.getElementById('ctx-reg-status').value = ctx.regime.status;
+        document.getElementById('ctx-reg-trend').value = ctx.regime.indexTrend;
+        document.getElementById('ctx-reg-vol').value = ctx.regime.volRegime;
+        document.getElementById('ctx-reg-macro').checked = ctx.regime.macroHeadwind;
+        document.getElementById('entry-ctx-details').open = ctxEnabled;
+        updateEntryCtxBadge();
         }));
       }
 
@@ -4802,6 +5092,31 @@
           state.ledgerSearch = e.target.value;
           renderLedger();
         });
+        function updateEntryCtxBadge() {
+          const badge = document.getElementById('entry-ctx-score-badge');
+          if (!badge) return;
+          const en = document.getElementById('entry-ctx-enabled').checked;
+          if (!en) {
+            badge.textContent = 'Unscored';
+            badge.className = 'px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300';
+            return;
+          }
+          const sc = statusPts(document.getElementById('ctx-theme-status').value) +
+                     statusPts(document.getElementById('ctx-sent-status').value) +
+                     statusPts(document.getElementById('ctx-reg-status').value);
+          badge.textContent = `${sc}/6`;
+          badge.className = `px-2 py-0.5 rounded-full text-[10px] font-bold ${contextBadgeCls(sc)}`;
+        }
+        window.updateEntryCtxBadge = updateEntryCtxBadge;
+        ['entry-ctx-enabled', 'ctx-theme-status', 'ctx-sent-status', 'ctx-reg-status'].forEach(elId => {
+          const el = document.getElementById(elId);
+          if (el) el.addEventListener('change', () => {
+            if (elId !== 'entry-ctx-enabled') document.getElementById('entry-ctx-enabled').checked = true;
+            updateEntryCtxBadge();
+          });
+        });
+        const lCtxEl = document.getElementById('ledger-context-filter');
+        if (lCtxEl) lCtxEl.addEventListener('change', e => { state.ledgerContext = e.target.value; renderLedger(); });
         document.getElementById('ledger-outcome-filter').addEventListener('change', e => {
           state.ledgerOutcome = e.target.value;
           renderLedger();
@@ -4844,7 +5159,27 @@
             tickers: document.getElementById('entry-tickers').value.toUpperCase().trim(),
             setups: state.activeEntrySetups.slice(),
             mistakes: state.activeEntryMistakes.slice(),
-            notes: document.getElementById('entry-notes').value.trim()
+            notes: document.getElementById('entry-notes').value.trim(),
+            context: document.getElementById('entry-ctx-enabled').checked ? normalizeContext({
+              theme: {
+                status: document.getElementById('ctx-theme-status').value,
+                tag: document.getElementById('ctx-theme-tag').value,
+                peerBasketConfirmed: document.getElementById('ctx-theme-peer').checked,
+                rsLeadership: document.getElementById('ctx-theme-rs').value
+              },
+              sentiment: {
+                status: document.getElementById('ctx-sent-status').value,
+                earningsReaction: document.getElementById('ctx-sent-earnings').value,
+                revisionTrend: document.getElementById('ctx-sent-rev').value,
+                shortInterestNote: document.getElementById('ctx-sent-si').value
+              },
+              regime: {
+                status: document.getElementById('ctx-reg-status').value,
+                indexTrend: document.getElementById('ctx-reg-trend').value,
+                volRegime: document.getElementById('ctx-reg-vol').value,
+                macroHeadwind: document.getElementById('ctx-reg-macro').checked
+              }
+            }) : null
           };
 
           if (id) {
