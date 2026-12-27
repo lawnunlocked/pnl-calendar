@@ -784,6 +784,21 @@
           </div>
         </details>
 
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+          <label class="space-y-0.5"><span class="text-slate-500 dark:text-slate-400 font-medium">Intended Entry</span>
+            <input id="entry-intended" type="number" step="0.01" placeholder="Optional" class="w-full h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular" />
+          </label>
+          <label class="space-y-0.5"><span class="text-slate-500 dark:text-slate-400 font-medium">Actual Fill</span>
+            <input id="entry-fill" type="number" step="0.01" placeholder="Optional" class="w-full h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular" />
+          </label>
+          <label class="space-y-0.5"><span class="text-slate-500 dark:text-slate-400 font-medium">MAE (R heat)</span>
+            <input id="entry-mae-r" type="number" step="0.05" placeholder="e.g., -0.4" class="w-full h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular" />
+          </label>
+          <label class="space-y-0.5"><span class="text-slate-500 dark:text-slate-400 font-medium">MFE (R peak)</span>
+            <input id="entry-mfe-r" type="number" step="0.05" placeholder="e.g., 2.8" class="w-full h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 tabular" />
+          </label>
+        </div>
+
         <div>
           <label for="entry-notes" class="block text-xs font-medium text-slate-600 dark:text-slate-300 mb-1">Journal Notes</label>
           <textarea id="entry-notes" rows="3" placeholder="Setup notes, market context, execution lessons..." class="w-full p-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/40"></textarea>
@@ -2590,8 +2605,12 @@
           }
         }
 
-        const riskPerShare = Math.max(0.01, Math.abs(entry - stop));
+        const rawRiskPerShare = Math.max(0.01, Math.abs(entry - stop));
+        const slipBuf = Math.max(0.01, entry * 0.0015); // Default 15 bps/side slippage buffer
+        const riskPerShare = rawRiskPerShare + (2 * slipBuf); // Effective 1R risk incl. round-trip slippage
+        const frictionPct = riskPerShare > 0 ? ((2 * slipBuf) / riskPerShare) * 100 : 0;
         const target2R = isLong ? entry + riskPerShare * 2 : Math.max(0.01, entry - riskPerShare * 2);
+        const target3R = isLong ? entry + riskPerShare * 3 : Math.max(0.01, entry - riskPerShare * 3);
         const rUnit = Math.max(10, Number(risk1R) || 250);
         const cashCap = Number(maxCash) > 0 ? Number(maxCash) : 0;
         const sharesByRisk = Math.max(0, Math.floor(rUnit / riskPerShare));
@@ -2600,6 +2619,7 @@
         const cashCapped = cashCap > 0 && sharesByCash < sharesByRisk;
         const posValue = shares * entry;
         const maxReward = shares * riskPerShare * 2;
+        const maxReward3R = shares * riskPerShare * 3;
         const maxLoss = shares * riskPerShare;
 
         // 6. Higher-Timeframe Daily Context
@@ -2669,11 +2689,37 @@
           ? (priorLow > 0 ? ((recentHigh - priorLow) / priorLow) * 100 : 0)
           : (priorHigh > 0 ? ((priorHigh - recentLow) / priorHigh) * 100 : 0);
 
-        const pctRanges = bars.map(b => (b.c > 0 ? (b.h - b.l) / b.c : 0));
-        const recentRange = pctRanges.slice(-5).reduce((a, b) => a + b, 0) / Math.min(5, pctRanges.length);
-        const priorPool = pctRanges.slice(0, Math.max(1, n - 5));
-        const priorRange = priorPool.reduce((a, b) => a + b, 0) / Math.max(1, priorPool.length);
-        const coilRatio = priorRange > 0 ? recentRange / priorRange : 1;
+        // True Range ATR(5) / ATR(20) VCP compression ratio (handles overnight gaps)
+        const trs = bars.map((b, idx) => {
+          const prevC = idx > 0 ? bars[idx - 1].c : b.o;
+          return Math.max(b.h - b.l, Math.abs(b.h - prevC), Math.abs(b.l - prevC));
+        });
+        const atr5 = trs.slice(-5).reduce((a, b) => a + b, 0) / Math.max(1, Math.min(5, trs.length));
+        const atr20 = trs.slice(-20).reduce((a, b) => a + b, 0) / Math.max(1, Math.min(20, trs.length));
+        const atrRatio = atr20 > 0 ? atr5 / atr20 : 1;
+        const coilRatio = atrRatio;
+        // Close Location Value (CLV): 1.0 = closed at exact high, 0.0 = closed at exact low
+        const trigBar = bars[n - 1];
+        const clv = (trigBar && trigBar.h > trigBar.l)
+          ? (isLong ? (trigBar.c - trigBar.l) / (trigBar.h - trigBar.l) : (trigBar.h - trigBar.c) / (trigBar.h - trigBar.l))
+          : 0.5;
+        // Session-normalized RVOL pace (projected full-day vs 20D daily avg volume)
+        let rvolPace = rvol;
+        const dAvgVol20 = htfBars.slice(-20).reduce((a, b) => a + (b.v || 0), 0) / Math.max(1, Math.min(20, htfBars.length));
+        if (!isDailyView && dAvgVol20 > 0) {
+          let sessStart = 0;
+          for (let i = n - 1; i > 0; i--) {
+            if (bars[i].time < bars[i - 1].time) { sessStart = i; break; }
+          }
+          const sessBars = bars.slice(sessStart);
+          const cumSessVol = sessBars.reduce((a, b) => a + (b.v || 0), 0);
+          const barMins = tf === '1m' ? 1 : (tf === '5m' ? 5 : (tf === '15m' ? 15 : 30));
+          const elapsedFrac = Math.max(0.08, Math.min(1, (sessBars.length * barMins) / 390));
+          rvolPace = (cumSessVol / elapsedFrac) / dAvgVol20;
+        }
+        const disqualifiers = [];
+        if (clv < 0.40) disqualifiers.push(`CLOSE_WEAKNESS: CLV ${clv.toFixed(2)} (wick rejection)`);
+        if (frictionPct > 30) disqualifiers.push(`FRICTION_TRAP: slippage is ${frictionPct.toFixed(0)}% of 1R`);
 
         if (legMovePct >= 30) {
           score += 10; factors.push({ label: `Leg +${Math.round(legMovePct)}%`, delta: 10 });
@@ -2685,11 +2731,15 @@
         }
 
         const entryDistPct = entry > 0 ? Math.abs(((currPrice - entry) / entry) * 100) : 0;
-        const isChasingEntry = (isLong && currPrice > entry * (isDailyView ? 1.075 : 1.028)) || (!isLong && currPrice < entry * (isDailyView ? 0.925 : 0.972));
+        const maxPivotExt = isDailyView ? 1.03 : (rvolPace >= 2.5 ? 1.03 : 1.015);
+        const maxPivotExtNeg = isDailyView ? 0.97 : (rvolPace >= 2.5 ? 0.97 : 0.985);
+        const isChasingEntry = (isLong && currPrice > entry * maxPivotExt) || (!isLong && currPrice < entry * maxPivotExtNeg);
         if (isChasingEntry) {
           score -= 12; factors.push({ label: 'Chasing', delta: -12 });
-          failedGates.push(`Extended (${entryDistPct.toFixed(1)}% past entry)`);
-          reasons.push(`Price is already ${entryDistPct.toFixed(1)}% past the entry trigger — avoid chasing.`);
+          const capPct = ((maxPivotExt - 1) * 100).toFixed(1);
+          failedGates.push(`Extended (+${entryDistPct.toFixed(1)}% > ${capPct}%)`);
+          disqualifiers.push(`EXTENDED_ENTRY: +${entryDistPct.toFixed(1)}% past pivot (max ${capPct}%)`);
+          reasons.push(`Price is already ${entryDistPct.toFixed(1)}% past pivot (max ${capPct}%) — compresses R:R.`);
         } else if (coilRatio <= 0.78) {
           score += 12; factors.push({ label: 'Tight Coil', delta: 12 });
           reasons.push(`Tight volatility contraction (${(coilRatio * 100).toFixed(0)}% of prior range) before breakout.`);
@@ -2813,22 +2863,25 @@
         if (adrPct < 3.5) aPlusMisses.push('ADR ≥3.5%');
         if (rvol < 1.1) aPlusMisses.push('RVOL ≥1.1×');
 
+        if (!isIexFeed && dVolM < 10) disqualifiers.push(`THIN_LIQ: $${dVolM.toFixed(1)}M/day (<$10M)`);
+        if (rvolPace < 0.85) disqualifiers.push(`LOW_RVOL_PACE: ${rvolPace.toFixed(2)}× (<0.85×)`);
+        if (isDailyExtended) disqualifiers.push(`DAILY_EXT: ${dailyEma20ExtPct > 0 ? '+' : ''}${dailyEma20ExtPct.toFixed(1)}% vs EMA20 (>12%)`);
+        if (htf.roomR < 2.0) disqualifiers.push(`SUPPLY_BLOCK: only ${htf.roomR.toFixed(1)}R room (<2.0R)`);
+
+        const isHardTrap = disqualifiers.length > 0 && (clv < 0.40 || isChasingEntry || isDailyExtended || (!isIexFeed && dVolM < 10) || htf.roomR < 1.5 || frictionPct > 30);
         let verdict, verdictCls;
-        if (score >= 85 && !hasGateBlock && aPlusMisses.length === 0) {
-          verdict = 'A+ Setup';
+        if (isHardTrap) {
+          verdict = 'TRAP (-EV)';
+          verdictCls = 'bg-rose-600 text-white';
+        } else if (score >= 80 && !hasGateBlock && htf.mtfLevel === 'full' && htf.roomR >= 2.5 && clv >= 0.65 && (isIexFeed || dVolM >= 20) && adrPct >= 3.5) {
+          verdict = 'GO (+EV)';
           verdictCls = 'bg-emerald-600 text-white';
-        } else if (score >= 68 && !hasGateBlock) {
-          verdict = 'B Setup';
-          verdictCls = 'bg-blue-600 text-white';
-          if (score >= 85 && aPlusMisses.length) {
-            reasons.push(`Held at B (needs ${aPlusMisses.join(', ')} for A+).`);
-          }
-        } else if (score >= 52) {
-          verdict = hasGateBlock ? 'Watch (Gated)' : 'Watch';
+        } else if (score >= 60 && !isHardTrap) {
+          verdict = 'WATCH';
           verdictCls = 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300';
         } else {
-          verdict = 'Avoid';
-          verdictCls = 'bg-rose-600 text-white';
+          verdict = 'LOW EDGE';
+          verdictCls = 'bg-slate-600 text-white';
         }
 
         // Priority score (peer RS percentile added right after universe analysis in renderPlanner):
@@ -2844,7 +2897,7 @@
           currPrice, vwap, vwapSeries, avwap, orbHigh, orbLow, r1, s1, rvol, priorityScore,
           boEntry, pbEntry, entry, entryLabel, stop, target2R,
           riskPerShare, shares, sharesByRisk, cashCapped, posValue, maxReward, maxLoss, rUnit, hasCatalyst, catalystLabel, aPlusMisses,
-          htf, factors, failedGates, dVolM, adrPct, legMovePct, rsRaw, rsRank, levelTouches, coilRatio, priorityScore, score, verdict, verdictCls, reasons
+          htf, factors, failedGates, disqualifiers, dVolM, adrPct, legMovePct, rsRaw, rsRank, levelTouches, coilRatio, atrRatio, clv, rvolPace, slipBuf, rawRiskPerShare, frictionPct, target3R, maxReward3R, priorityScore, score, verdict, verdictCls, reasons
         };
       }
 
@@ -3046,7 +3099,7 @@
 
       // Finviz-style zoomed-out Daily chart: SMA20 (purple), SMA50 (orange), SMA200 (blue),
       // auto-detected diagonal S/R trendlines, volume histogram, and yellow right-axis last price tag.
-      function drawFinvizGridCanvas(canvas, item, dailyBars, tfLabel = '1D') {
+      function drawFinvizGridCanvas(canvas, item, dailyBars, tfLabel = '1D', ta = null) {
         const dpr = window.devicePixelRatio || 1;
         const cssW = canvas.clientWidth || 380;
         const cssH = canvas.clientHeight || 200;
@@ -3194,6 +3247,80 @@
         drawLine(sma200, '#38bdf8', 1.2);
         drawLine(sma50, '#f59e0b', 1.25);
         drawLine(sma20, '#c084fc', 1.25);
+
+        // On-Chart +EV Execution Overlays (Entry / Stop / T1 2R / T2 3R / Supply / Tight Coil / Pace)
+        if (ta && ta.entry > 0 && ta.stop > 0) {
+          const isTrap = ta.verdict === 'TRAP (-EV)';
+          const alpha = isTrap ? 0.35 : 0.92;
+          const boxAlpha = isTrap ? 0.06 : 0.14;
+          const clampY = p => Math.max(pad.top + 4, Math.min(pad.top + priceH - 4, yP(p)));
+
+          // Teal contraction highlight over last 5 bars when ATR5/ATR20 <= 0.75
+          if (ta.atrRatio && ta.atrRatio <= 0.75 && n >= 6) {
+            ctx.save();
+            ctx.fillStyle = 'rgba(20,184,166,0.12)';
+            const xS = xB(n - 5) - stepX / 2;
+            ctx.fillRect(xS, pad.top, (pad.left + plotW) - xS, priceH);
+            ctx.restore();
+          }
+
+          const yE = clampY(ta.entry);
+          const yS = clampY(ta.stop);
+          const yT1 = clampY(ta.target2R);
+          const yT2 = clampY(ta.target3R || ta.target2R);
+          const xStart = pad.left + plotW * 0.62;
+          const wBox = (pad.left + plotW) - xStart;
+
+          ctx.save();
+          // Shaded risk & reward boxes (dimmed on TRAP)
+          ctx.fillStyle = `rgba(225,29,72,${boxAlpha})`;
+          ctx.fillRect(xStart, Math.min(yE, yS), wBox, Math.max(2, Math.abs(yS - yE)));
+          ctx.fillStyle = `rgba(16,185,129,${boxAlpha})`;
+          ctx.fillRect(xStart, Math.min(yE, yT1), wBox, Math.max(2, Math.abs(yE - yT1)));
+
+          const drawTagLine = (y, col, lbl, dashed) => {
+            ctx.save();
+            ctx.globalAlpha = alpha;
+            ctx.strokeStyle = col;
+            ctx.lineWidth = 1.1;
+            if (dashed) ctx.setLineDash([4, 3]);
+            ctx.beginPath(); ctx.moveTo(xStart, y); ctx.lineTo(pad.left + plotW, y); ctx.stroke();
+            ctx.setLineDash([]);
+            ctx.fillStyle = col;
+            ctx.font = '700 7.5px Inter, system-ui, sans-serif';
+            ctx.textAlign = 'left';
+            ctx.fillText(lbl, xStart + 2, Math.max(pad.top + 8, y - 2));
+            ctx.restore();
+          };
+          drawTagLine(yT2, '#059669', `3R`, true);
+          drawTagLine(yT1, '#10b981', `2R`, false);
+          drawTagLine(yE, '#3b82f6', isTrap ? `ENT (TRAP)` : `ENT`, true);
+          drawTagLine(yS, '#f43f5e', `STP`, false);
+
+          // Overhead supply warning line when room < 2.5R
+          if (ta.htf && ta.htf.roomR < 2.5 && ta.htf.nextWall > 0) {
+            drawTagLine(clampY(ta.htf.nextWall), '#f59e0b', `SUP ${ta.htf.roomR.toFixed(1)}R`, true);
+          }
+
+          // Compact bottom-right RVOL Pace meter
+          if (typeof ta.rvolPace === 'number') {
+            const pmW = 54, pmH = 5;
+            const pmX = pad.left + plotW - pmW - 4;
+            const pmY = pad.top + priceH - 11;
+            ctx.fillStyle = 'rgba(15,23,42,0.85)';
+            ctx.fillRect(pmX - 2, pmY - 10, pmW + 4, 17);
+            ctx.fillStyle = '#334155';
+            ctx.fillRect(pmX, pmY, pmW, pmH);
+            const pFrac = Math.min(1, ta.rvolPace / 2.5);
+            ctx.fillStyle = ta.rvolPace >= 1.5 ? '#10b981' : (ta.rvolPace >= 0.9 ? '#94a3b8' : '#f43f5e');
+            ctx.fillRect(pmX, pmY, pmW * pFrac, pmH);
+            ctx.fillStyle = '#cbd5e1';
+            ctx.font = '700 7px Inter, system-ui, sans-serif';
+            ctx.textAlign = 'right';
+            ctx.fillText(`PACE ${ta.rvolPace.toFixed(1)}×`, pmX + pmW, pmY - 2);
+          }
+          ctx.restore();
+        }
 
         // Right-axis last price highlight pill (Finviz yellow tag)
         const lastC = bars[n - 1].c;
@@ -3353,7 +3480,7 @@
         );
         const topAPlusMap = new Map();
         for (const x of focusRanked) {
-          if (x.ta.verdict === 'A+ Setup' && x.ta.htf.mtfLevel !== 'clash' && apRank < 3) {
+          if (x.ta.verdict === 'GO (+EV)' && x.ta.htf.mtfLevel !== 'clash' && apRank < 3) {
             apRank++;
             topAPlusMap.set(x.item.id, apRank);
           }
@@ -3403,10 +3530,10 @@
           const aboveEma50 = totalN ? analyzed.filter(x => x.ta.htf && x.ta.htf.ema50 > 0 && x.ta.currPrice > x.ta.htf.ema50).length : 0;
           const pct20 = totalN ? Math.round((aboveEma20 / totalN) * 100) : 0;
           const pct50 = totalN ? Math.round((aboveEma50 / totalN) * 100) : 0;
-          const aPlusN = analyzed.filter(x => x.ta.verdict === 'A+ Setup').length;
-          const bN = analyzed.filter(x => x.ta.verdict === 'B Setup').length;
-          const watchN = analyzed.filter(x => x.ta.verdict.startsWith('Watch')).length;
-          const avoidN = analyzed.filter(x => x.ta.verdict === 'Avoid').length;
+          const aPlusN = analyzed.filter(x => x.ta.verdict === 'GO (+EV)').length;
+          const bN = analyzed.filter(x => x.ta.verdict === 'WATCH').length;
+          const watchN = analyzed.filter(x => x.ta.verdict === 'LOW EDGE').length;
+          const avoidN = analyzed.filter(x => x.ta.verdict === 'TRAP (-EV)').length;
 
           const spyR = state.regimeCache && state.regimeCache.SPY;
           const iwmR = state.regimeCache && state.regimeCache.IWM;
@@ -3457,10 +3584,10 @@
                   ${avoidN ? `<div class="h-full bg-rose-500" style="width:${barPct(avoidN)}%" title="Avoid: ${avoidN}"></div>` : ''}
                 </div>
                 <div class="flex flex-wrap gap-x-2.5 text-[10px] font-semibold tabular">
-                  <span class="text-emerald-600 dark:text-emerald-400">A+ ${aPlusN}</span>
-                  <span class="text-blue-600 dark:text-blue-400">B ${bN}</span>
-                  <span class="text-amber-600 dark:text-amber-400">Watch ${watchN}</span>
-                  <span class="text-rose-600 dark:text-rose-400">Avoid ${avoidN}</span>
+                  <span class="text-emerald-600 dark:text-emerald-400">GO ${aPlusN}</span>
+                  <span class="text-amber-600 dark:text-amber-400">WATCH ${bN}</span>
+                  <span class="text-slate-500 dark:text-slate-400">LOW ${watchN}</span>
+                  <span class="text-rose-600 dark:text-rose-400">TRAP ${avoidN}</span>
                 </div>
               </div>
             </div>`;
@@ -3548,11 +3675,19 @@
                     <div class="text-[9px] text-slate-400">-$${Math.round(ta.maxLoss)}</div>
                   </div>
                   <div class="rounded-lg bg-emerald-950/50 border border-emerald-800/50 p-1.5">
-                    <div class="text-[9px] text-emerald-300 font-semibold uppercase">Target (2R)</div>
-                    <div class="font-bold text-emerald-300">$${ta.target2R.toFixed(2)}</div>
-                    <div class="text-[9px] text-slate-400">+$${Math.round(ta.maxReward)}</div>
+                    <div class="text-[9px] text-emerald-300 font-semibold uppercase">T1 2R / T2 3R</div>
+                    <div class="font-bold text-emerald-300">$${ta.target2R.toFixed(2)} / $${(ta.target3R || ta.target2R).toFixed(2)}</div>
+                    <div class="text-[9px] text-slate-400">+$${Math.round(ta.maxReward)} / +$${Math.round(ta.maxReward3R || ta.maxReward)}</div>
                   </div>
                 </div>
+                <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1 px-2 py-1 rounded bg-slate-900/90 border border-slate-800 text-[9.5px] tabular">
+                  <span>CLV <strong class="${ta.clv >= 0.65 ? 'text-emerald-400' : ta.clv < 0.40 ? 'text-rose-400' : 'text-slate-200'}">${(ta.clv || 0).toFixed(2)}</strong></span>
+                  <span>ATR5/20 <strong class="${ta.atrRatio <= 0.75 ? 'text-teal-300' : 'text-slate-200'}">${(ta.atrRatio || 1).toFixed(2)}</strong></span>
+                  <span>Pace <strong class="${ta.rvolPace >= 1.5 ? 'text-emerald-400' : ta.rvolPace < 0.9 ? 'text-rose-400' : 'text-slate-200'}">${(ta.rvolPace || ta.rvol).toFixed(2)}×</strong></span>
+                  <span>Room <strong>${ta.htf.roomR.toFixed(1)}R</strong></span>
+                  <span>Slip <strong class="${ta.frictionPct > 30 ? 'text-rose-400' : 'text-slate-300'}">${(ta.frictionPct || 0).toFixed(0)}% of 1R</strong></span>
+                </div>
+                ${ta.disqualifiers && ta.disqualifiers.length ? `<div class="rounded bg-rose-950/60 border border-rose-800/60 px-2 py-1 text-[9.5px] text-rose-200 font-medium">${ta.disqualifiers.map(d => escapeHtml(d)).join(' · ')}</div>` : ''}
                 <div class="flex flex-wrap items-center justify-between gap-1.5 px-2 py-1 rounded bg-slate-900/90 border border-slate-800 text-[10px]">
                   <span><strong>Theme:</strong> ${autoTh.mapped ? `${escapeHtml(autoTh.tag)} (${autoTh.status.toUpperCase()} · ${autoTh.rsLeadership}${autoTh.ownRet !== null ? `, 20D ${autoTh.ownRet >= 0 ? '+' : ''}${autoTh.ownRet.toFixed(1)}%` : ''}${autoTh.peerAvgRet !== null ? ` vs peers ${autoTh.peerAvgRet >= 0 ? '+' : ''}${autoTh.peerAvgRet.toFixed(1)}%` : ''})` : 'Unmapped'}</span>
                   <span class="text-slate-400">$${ta.dVolM >= 10 ? Math.round(ta.dVolM) : ta.dVolM.toFixed(1)}M/d · RVOL ${ta.rvol.toFixed(1)}×</span>
@@ -3581,7 +3716,7 @@
           const tfCached = (tf !== '1D' && item.tfBars && Array.isArray(item.tfBars[tf]) && item.tfBars[tf].length >= 6) ? item.tfBars[tf] : null;
           const gridBars = tfCached || ((tf !== '1D' && item.candles && item.candles.length >= 6 && item.tf === tf) ? item.candles : dBars);
           const gridTf = (tfCached || (tf !== '1D' && item.candles && item.candles.length >= 6 && item.tf === tf)) ? tf : '1D';
-          if (c) drawFinvizGridCanvas(c, item, gridBars, gridTf);
+          if (c) drawFinvizGridCanvas(c, item, gridBars, gridTf, ta);
         });
 
         grid.querySelectorAll('button[data-fv-star]').forEach(sb => {
@@ -4640,6 +4775,10 @@
         document.getElementById('entry-risk-r').value = existing && existing.risk1R ? existing.risk1R : '';
         document.getElementById('entry-tickers').value = existing ? (existing.tickers || '') : '';
         document.getElementById('entry-notes').value = existing ? (existing.notes || '') : '';
+        document.getElementById('entry-intended').value = existing && existing.intendedEntry ? existing.intendedEntry : '';
+        document.getElementById('entry-fill').value = existing && existing.fillPrice ? existing.fillPrice : '';
+        document.getElementById('entry-mae-r').value = existing && existing.maeR !== undefined && existing.maeR !== null ? existing.maeR : '';
+        document.getElementById('entry-mfe-r').value = existing && existing.mfeR !== undefined && existing.mfeR !== null ? existing.mfeR : '';
         state.activeEntrySetups = existing && Array.isArray(existing.setups) ? existing.setups.slice() : [];
         state.activeEntryMistakes = existing && Array.isArray(existing.mistakes) ? existing.mistakes.slice() : [];
         state.activeEntryGrade = existing && existing.grade ? existing.grade : '';
@@ -5275,6 +5414,10 @@
             setups: state.activeEntrySetups.slice(),
             mistakes: state.activeEntryMistakes.slice(),
             notes: document.getElementById('entry-notes').value.trim(),
+            intendedEntry: parseFloat(document.getElementById('entry-intended').value) || 0,
+            fillPrice: parseFloat(document.getElementById('entry-fill').value) || 0,
+            maeR: document.getElementById('entry-mae-r').value !== '' ? parseFloat(document.getElementById('entry-mae-r').value) : null,
+            mfeR: document.getElementById('entry-mfe-r').value !== '' ? parseFloat(document.getElementById('entry-mfe-r').value) : null,
             context: document.getElementById('entry-ctx-enabled').checked ? normalizeContext({
               theme: {
                 status: document.getElementById('ctx-theme-status').value,
@@ -5579,7 +5722,7 @@
         });
         document.getElementById('btn-pl-prune-avoid')?.addEventListener('click', () => {
           const list = window._lastPlAnalyzed || [];
-          const removeIds = new Set(list.filter(x => x.ta.verdict === 'Avoid').map(x => x.item.id));
+          const removeIds = new Set(list.filter(x => x.ta.verdict === 'TRAP (-EV)').map(x => x.item.id));
           if (!removeIds.size) { showToast('No Avoid setups to prune.', 'info'); return; }
           state.plannerItems = state.plannerItems.filter(x => !removeIds.has(x.id));
           saveState(); renderPlanner();
@@ -5587,7 +5730,7 @@
         });
         document.getElementById('btn-pl-prune-below-b')?.addEventListener('click', () => {
           const list = window._lastPlAnalyzed || [];
-          const keepIds = new Set(list.filter(x => x.ta.verdict === 'A+ Setup' || x.ta.verdict === 'B Setup').map(x => x.item.id));
+          const keepIds = new Set(list.filter(x => x.ta.verdict === 'GO (+EV)' || x.ta.verdict === 'WATCH').map(x => x.item.id));
           const removed = state.plannerItems.length - keepIds.size;
           if (removed <= 0) { showToast('All tickers are already A+ or B.', 'info'); return; }
           state.plannerItems = state.plannerItems.filter(x => keepIds.has(x.id));
