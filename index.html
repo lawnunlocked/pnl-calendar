@@ -523,10 +523,7 @@
             <p class="text-xs text-slate-500 dark:text-slate-400">Intraday entries graded with Daily trend (EMA20/50), room to major S/R, VWAP, ORB, and fixed-1R risk sizing.</p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
-            <div class="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 p-0.5 text-xs">
-              <button type="button" data-pl-view="cards" class="pl-view-btn px-2.5 py-1 rounded-md font-semibold bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm">Cards</button>
-              <button type="button" data-pl-view="grid" class="pl-view-btn px-2.5 py-1 rounded-md font-medium text-slate-600 dark:text-slate-400">Finviz Grid</button>
-            </div>
+
             <div class="inline-flex items-center rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 p-0.5 text-xs">
               <button type="button" data-pl-tf="5m" class="pl-tf-btn px-2.5 py-1 rounded-md font-semibold bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm">5m</button>
               <button type="button" data-pl-tf="15m" class="pl-tf-btn px-2.5 py-1 rounded-md font-medium text-slate-600 dark:text-slate-400">15m</button>
@@ -1237,7 +1234,10 @@
         plannerSearch: '',
         autoWatchlist: [],
         plannerAutoWlOpen: false,
-        plannerViewMode: 'cards',
+        plannerViewMode: 'grid',
+        openFvDetailId: null,
+        peerDailyCache: {},
+        regimeCache: null,
         plannerOnlyStarred: false,
         charts: { equity: null, drawdown: null, daily: null, weekday: null, frequency: null, grade: null, context: null }
       };
@@ -1279,6 +1279,9 @@
               state.tradeCharts = Array.isArray(parsed.tradeCharts) ? parsed.tradeCharts : (state.isSample ? getSampleTradeCharts() : []);
               state.plannerItems = Array.isArray(parsed.plannerItems) ? parsed.plannerItems : getDefaultPlannerItems();
               state.autoWatchlist = Array.isArray(parsed.autoWatchlist) ? parsed.autoWatchlist : [];
+              state.peerDailyCache = (parsed.peerDailyCache && typeof parsed.peerDailyCache === 'object') ? parsed.peerDailyCache : {};
+              state.regimeCache = (parsed.regimeCache && typeof parsed.regimeCache === 'object') ? parsed.regimeCache : null;
+              state.plannerViewMode = 'grid';
               return;
             }
           }
@@ -1304,6 +1307,8 @@
             tradeCharts: state.tradeCharts,
             plannerItems: state.plannerItems,
             autoWatchlist: state.autoWatchlist,
+            peerDailyCache: state.peerDailyCache || {},
+            regimeCache: state.regimeCache || null,
             isSample: state.isSample
           }));
           requestPersistentStorage();
@@ -1382,6 +1387,130 @@
         if (score >= 5) return 'aligned';
         if (score >= 3) return 'mixed';
         return 'low';
+      }
+
+      // === Built-in Theme & Peer Basket Dictionary (Individual Stock Theme Grading) ===
+      const THEME_GROUPS = {
+        'Equipment Rental': { short: 'EqRent', peers: ['EQPT', 'URI', 'HRI', 'WSC', 'MGRC'] },
+        'Crypto Miners': { short: 'Crypto', peers: ['CIFR', 'MARA', 'WULF', 'IREN', 'CLSK', 'BTBT', 'BTDR', 'RIOT'] },
+        'Quantum': { short: 'Quant', peers: ['RGTI', 'LAES', 'IONQ', 'QBTS', 'QUBT'] },
+        'Nuclear / Power': { short: 'Nuke', peers: ['SMR', 'NNE', 'OKLO', 'CEG', 'VST'] },
+        'Solar / Clean': { short: 'Solar', peers: ['CSIQ', 'EOSE', 'FLNC', 'ENPH', 'FSLR'] },
+        'Rare Earth': { short: 'Matls', peers: ['USAR', 'CRML', 'MP', 'ALB'] },
+        'Biotech': { short: 'Bio', peers: ['ERAS', 'SLS', 'SGMT', 'ABSI', 'SMMT', 'CAPR', 'LEGN', 'XBI'] },
+        'MedTech / Health': { short: 'Hlth', peers: ['TDOC', 'PRGO', 'SGHT', 'IHI'] },
+        'AI / Data / Tech': { short: 'Tech', peers: ['BB', 'APPS', 'PLTR', 'QQQ'] },
+        'Space / Defense': { short: 'Def', peers: ['RCAT', 'RKLB', 'ITA', 'LMT'] },
+        'EV / Auto': { short: 'EV', peers: ['CHPT', 'RIVN', 'TSLA', 'LCID'] },
+        'Home / Housing': { short: 'Home', peers: ['OPEN', 'XHB', 'ITB'] },
+        'Consumer / Retail': { short: 'Cons', peers: ['JMKE', 'AMC', 'SMPL', 'BLMN', 'XLY'] },
+        'Energy / Oil': { short: 'Oil', peers: ['EROC', 'XLE', 'XOP'] },
+        'Semis': { short: 'Semi', peers: ['NVDA', 'AMD', 'SOXX', 'SMH'] }
+      };
+
+      function findThemeForSymbol(sym) {
+        const s = String(sym || '').toUpperCase().trim();
+        for (const [name, cfg] of Object.entries(THEME_GROUPS)) {
+          if (cfg.peers.includes(s)) return { name, short: cfg.short, peers: cfg.peers };
+        }
+        return null;
+      }
+
+      function getDailyBarsForAnySymbol(sym) {
+        const s = String(sym || '').toUpperCase();
+        const found = state.plannerItems.find(x => x.symbol === s && x.dailyCandles && x.dailyCandles.length >= 15);
+        if (found) return found.dailyCandles;
+        const cached = state.peerDailyCache && state.peerDailyCache[s];
+        if (Array.isArray(cached) && cached.length >= 15) return cached;
+        return null;
+      }
+
+      function calcRetPct(bars, lookback = 20) {
+        if (!bars || bars.length < 2) return null;
+        const end = bars[bars.length - 1].c;
+        const startIdx = Math.max(0, bars.length - 1 - lookback);
+        const start = bars[startIdx].c;
+        if (!start || start <= 0) return null;
+        return ((end - start) / start) * 100;
+      }
+
+      function isAboveSma20(bars) {
+        if (!bars || bars.length < 20) return null;
+        const avg = bars.slice(-20).reduce((a, b) => a + b.c, 0) / 20;
+        return bars[bars.length - 1].c > avg;
+      }
+
+      function computeAutoThemeForItem(item, ownDailyBars) {
+        const manualTag = item && item.context && item.context.theme && item.context.theme.tag;
+        const group = findThemeForSymbol(item.symbol);
+        const tag = manualTag || (group ? group.name : '');
+        const short = group ? group.short : (tag ? tag.slice(0, 6) : '');
+        if (!group && !manualTag) {
+          return { status: 'caution', short: '—', tag: '', peerBasketConfirmed: false, rsLeadership: 'inline', peerAvgRet: null, ownRet: null, peersUsed: 0, mapped: false };
+        }
+        const peerSyms = group ? group.peers.filter(p => p !== item.symbol) : [];
+        const ownRet = calcRetPct(ownDailyBars, 20);
+        const peerRets = [];
+        let peerAbove = 0, peerChecked = 0;
+        peerSyms.forEach(p => {
+          const pb = getDailyBarsForAnySymbol(p);
+          if (!pb) return;
+          const r = calcRetPct(pb, 20);
+          if (r !== null) peerRets.push(r);
+          const ab = isAboveSma20(pb);
+          if (ab !== null) { peerChecked++; if (ab) peerAbove++; }
+        });
+        const peerAvgRet = peerRets.length ? (peerRets.reduce((a, b) => a + b, 0) / peerRets.length) : null;
+        const peerBasketConfirmed = peerChecked > 0
+          ? (peerAbove / peerChecked >= 0.5)
+          : (peerAvgRet !== null ? peerAvgRet > 0 : Boolean(isAboveSma20(ownDailyBars)));
+
+        let rsLeadership = 'inline';
+        if (ownRet !== null && peerAvgRet !== null) {
+          if (ownRet >= peerAvgRet + 3.0) rsLeadership = 'leading';
+          else if (ownRet <= peerAvgRet - 3.0) rsLeadership = 'lagging';
+        } else if (ownRet !== null) {
+          if (ownRet >= 8) rsLeadership = 'leading';
+          else if (ownRet <= -5) rsLeadership = 'lagging';
+        }
+
+        let status = 'caution';
+        if (peerBasketConfirmed && (rsLeadership === 'leading' || rsLeadership === 'inline')) status = 'pass';
+        else if (!peerBasketConfirmed && rsLeadership === 'lagging') status = 'reject';
+        else status = 'caution';
+
+        return {
+          status, short, tag, peerBasketConfirmed, rsLeadership,
+          peerAvgRet, ownRet, peersUsed: peerRets.length, mapped: true
+        };
+      }
+
+      function computeRegimeFromBars(bars) {
+        if (!bars || bars.length < 25) return null;
+        const closes = bars.map(b => b.c);
+        const calcEma = (arr, per) => {
+          const k = 2 / (per + 1);
+          let e = arr[0];
+          for (let i = 1; i < arr.length; i++) e = arr[i] * k + e * (1 - k);
+          return e;
+        };
+        const last = closes[closes.length - 1];
+        const ema20 = calcEma(closes, 20);
+        const ema50 = calcEma(closes, Math.min(50, closes.length));
+        let trend = 'chop';
+        if (last > ema20 && ema20 > ema50) trend = 'uptrend';
+        else if (last < ema20 && ema20 < ema50) trend = 'downtrend';
+        const rets = [];
+        for (let i = 1; i < closes.length; i++) {
+          if (closes[i - 1] > 0) rets.push(Math.abs((closes[i] - closes[i - 1]) / closes[i - 1]) * 100);
+        }
+        const v10 = rets.slice(-10).reduce((a, b) => a + b, 0) / Math.max(1, Math.min(10, rets.length));
+        const v30 = rets.slice(-30).reduce((a, b) => a + b, 0) / Math.max(1, Math.min(30, rets.length));
+        let volRegime = 'low_vol';
+        if (v10 > v30 * 1.25 && v10 > 1.1) volRegime = 'rising_vol';
+        else if (v10 < v30 * 0.85 && v30 > 1.2) volRegime = 'post_spike';
+        const ret20 = calcRetPct(bars, 20);
+        return { last, trend, volRegime, ret20 };
       }
 
       function gradeBadgeCls(g) {
@@ -2883,6 +3012,8 @@
           ? await fetchAlpacaBars(item.symbol, state.plannerTf, plannerBarCount)
           : await fetchTdTimeSeries(item.symbol, mapTfToTdInterval(state.plannerTf), plannerBarCount);
         if (bars && bars.length >= 6) {
+          if (!item.tfBars || typeof item.tfBars !== 'object') item.tfBars = {};
+          item.tfBars[state.plannerTf] = bars;
           item.candles = bars;
           item.source = 'ohlc';
           item.tf = state.plannerTf;
@@ -2894,7 +3025,7 @@
               const dBars = useAlpaca
                 ? await fetchAlpacaBars(item.symbol, '1D', 60)
                 : await fetchTdTimeSeries(item.symbol, '1day', 60);
-              if (dBars && dBars.length >= 20) { item.dailyCandles = dBars; item.dailyFeedUsed = dBars._feed || item.feedUsed; }
+              if (dBars && dBars.length >= 20) { item.dailyCandles = dBars; item.dailyFeedUsed = dBars._feed || item.feedUsed; if (!state.peerDailyCache) state.peerDailyCache = {}; state.peerDailyCache[item.symbol] = dBars; }
             }
           } catch (_) {}
           return true;
@@ -3176,7 +3307,9 @@
 
         const analyzed = state.plannerItems.map(item => {
           const mode = item.entryMode || 'breakout';
-          const bars = (item.candles && item.candles.length >= 6 && item.tf === tf)
+          const cachedTf = item.tfBars && Array.isArray(item.tfBars[tf]) && item.tfBars[tf].length >= 6 ? item.tfBars[tf] : null;
+          if (cachedTf) { item.candles = cachedTf; item.tf = tf; item.source = 'ohlc'; }
+          const bars = cachedTf ? cachedTf : (item.candles && item.candles.length >= 6 && item.tf === tf)
             ? item.candles
             : generatePlannerPreviewBars(item.symbol, tf, item.side);
           const ta = analyzeIntradaySetup(bars, item.side, tf, state.ruleDefaultR, mode, item.dailyCandles, item.symbol, state.ruleMaxCash, Boolean(item.hasCatalyst));
@@ -3262,96 +3395,75 @@
         // Cache latest evaluated verdicts for quick 1-tap pruning
         window._lastPlAnalyzed = analyzed;
         // Render Today's Tape visual Context & Breadth Banner (Regime · Theme Leaders · Readiness)
+        // Persistent Global Market Regime Box (SPY/IWM when fetched + watchlist breadth + readiness bar)
         const bannerEl = document.getElementById('pl-context-banner');
         if (bannerEl) {
           const totalN = analyzed.length;
-          if (!totalN) {
-            bannerEl.classList.add('hidden');
-          } else {
-            bannerEl.classList.remove('hidden');
-            const aboveEma20 = analyzed.filter(x => x.ta.htf && x.ta.htf.ema20 > 0 && x.ta.currPrice > x.ta.htf.ema20).length;
-            const aboveEma50 = analyzed.filter(x => x.ta.htf && x.ta.htf.ema50 > 0 && x.ta.currPrice > x.ta.htf.ema50).length;
-            const pct20 = Math.round((aboveEma20 / totalN) * 100);
-            const pct50 = Math.round((aboveEma50 / totalN) * 100);
-            const aPlusN = analyzed.filter(x => x.ta.verdict === 'A+ Setup').length;
-            const bN = analyzed.filter(x => x.ta.verdict === 'B Setup').length;
-            const watchN = analyzed.filter(x => x.ta.verdict.startsWith('Watch')).length;
-            const avoidN = analyzed.filter(x => x.ta.verdict === 'Avoid').length;
+          const aboveEma20 = totalN ? analyzed.filter(x => x.ta.htf && x.ta.htf.ema20 > 0 && x.ta.currPrice > x.ta.htf.ema20).length : 0;
+          const aboveEma50 = totalN ? analyzed.filter(x => x.ta.htf && x.ta.htf.ema50 > 0 && x.ta.currPrice > x.ta.htf.ema50).length : 0;
+          const pct20 = totalN ? Math.round((aboveEma20 / totalN) * 100) : 0;
+          const pct50 = totalN ? Math.round((aboveEma50 / totalN) * 100) : 0;
+          const aPlusN = analyzed.filter(x => x.ta.verdict === 'A+ Setup').length;
+          const bN = analyzed.filter(x => x.ta.verdict === 'B Setup').length;
+          const watchN = analyzed.filter(x => x.ta.verdict.startsWith('Watch')).length;
+          const avoidN = analyzed.filter(x => x.ta.verdict === 'Avoid').length;
 
-            // Regime derived automatically from loaded watchlist breadth
-            let regLabel = 'CHOP', regCls = 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300', regBar = 'bg-amber-500', regTip = 'Selective tape — stick to top tight bases or smaller size.';
-            if (pct20 >= 60 && pct50 >= 55) {
-              regLabel = 'RISK-ON'; regCls = 'bg-emerald-600 text-white'; regBar = 'bg-emerald-500'; regTip = 'Broad uptrend — press top #1–#3 leaders on confirmed breaks.';
-            } else if (pct20 < 40) {
-              regLabel = 'RISK-OFF'; regCls = 'bg-rose-600 text-white'; regBar = 'bg-rose-500'; regTip = 'Weak breadth — protect cash, demand A+ only or sit out.';
-            }
+          const spyR = state.regimeCache && state.regimeCache.SPY;
+          const iwmR = state.regimeCache && state.regimeCache.IWM;
+          const trendBadge = (sym, r) => {
+            if (!r) return `<span class="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-500 text-[10px] font-semibold">${sym}: —</span>`;
+            const cls = r.trend === 'uptrend' ? 'bg-emerald-600 text-white' : (r.trend === 'downtrend' ? 'bg-rose-600 text-white' : 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300');
+            return `<span class="px-1.5 py-0.5 rounded text-[10px] font-bold ${cls}">${sym} ${r.trend.toUpperCase()}${r.ret20 !== null ? ` (${r.ret20 >= 0 ? '+' : ''}${r.ret20.toFixed(1)}%)` : ''}</span>`;
+          };
 
-            // Theme Leaders from scored setups
-            const themeMap = {};
-            analyzed.forEach(({ item }) => {
-              if (!hasScoredContext(item)) return;
-              const tag = (item.context.theme && item.context.theme.tag || '').trim();
-              if (!tag) return;
-              if (!themeMap[tag]) themeMap[tag] = { tag, count: 0, sum: 0 };
-              themeMap[tag].count += 1;
-              themeMap[tag].sum += item.context.alignmentScore;
-            });
-            const topThemes = Object.values(themeMap)
-              .map(t => ({ ...t, avg: t.sum / t.count }))
-              .sort((a, b) => b.avg - a.avg || b.count - a.count)
-              .slice(0, 4);
-
-            const barPct = cnt => ((cnt / totalN) * 100).toFixed(1);
-            bannerEl.innerHTML = `
-              <div class="grid grid-cols-1 md:grid-cols-3 gap-3 items-center">
-                <div class="space-y-1.5">
-                  <div class="flex items-center justify-between gap-2">
-                    <span class="text-[10px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">Market Regime</span>
-                    <span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold tracking-wide ${regCls}">${regLabel}</span>
-                  </div>
-                  <div class="flex items-center gap-2 text-[10px] text-slate-600 dark:text-slate-300 tabular">
-                    <span>&gt;EMA20: <strong>${pct20}%</strong></span>
-                    <span class="text-slate-300 dark:text-slate-600">|</span>
-                    <span>&gt;EMA50: <strong>${pct50}%</strong></span>
-                  </div>
-                  <div class="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-                    <div class="h-full ${regBar} transition-all" style="width:${pct20}%"></div>
-                  </div>
-                  <div class="text-[10px] text-slate-500 dark:text-slate-400">${regTip}</div>
-                </div>
-
-                <div class="space-y-1.5">
-                  <div class="flex items-center justify-between gap-2">
-                    <span class="text-[10px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">Theme Leaders</span>
-                    <span class="text-[10px] text-slate-400">From +Ctx tags</span>
-                  </div>
-                  <div class="flex flex-wrap gap-1.5">
-                    ${topThemes.length
-                      ? topThemes.map(t => `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200">${escapeHtml(t.tag)} <strong class="${t.avg >= 5 ? 'text-emerald-600 dark:text-emerald-400' : t.avg >= 3 ? 'text-amber-600 dark:text-amber-400' : 'text-rose-600 dark:text-rose-400'}">${t.avg.toFixed(1)}</strong></span>`).join('')
-                      : `<span class="text-[10px] text-slate-400">Tag themes via <strong>+ Ctx</strong> on any setup card to see leading groups here.</span>`}
-                  </div>
-                </div>
-
-                <div class="space-y-1.5">
-                  <div class="flex items-center justify-between gap-2">
-                    <span class="text-[10px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">Watchlist Readiness</span>
-                    <span class="text-[10px] font-semibold text-slate-500 dark:text-slate-400 tabular">${totalN} tickers</span>
-                  </div>
-                  <div class="h-2.5 w-full rounded-full overflow-hidden flex bg-slate-200 dark:bg-slate-800">
-                    ${aPlusN ? `<div class="h-full bg-emerald-500" style="width:${barPct(aPlusN)}%" title="A+: ${aPlusN}"></div>` : ''}
-                    ${bN ? `<div class="h-full bg-blue-500" style="width:${barPct(bN)}%" title="B: ${bN}"></div>` : ''}
-                    ${watchN ? `<div class="h-full bg-amber-400" style="width:${barPct(watchN)}%" title="Watch: ${watchN}"></div>` : ''}
-                    ${avoidN ? `<div class="h-full bg-rose-500" style="width:${barPct(avoidN)}%" title="Avoid: ${avoidN}"></div>` : ''}
-                  </div>
-                  <div class="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px] font-semibold tabular">
-                    <span class="text-emerald-600 dark:text-emerald-400">A+ ${aPlusN}</span>
-                    <span class="text-blue-600 dark:text-blue-400">B ${bN}</span>
-                    <span class="text-amber-600 dark:text-amber-400">Watch ${watchN}</span>
-                    <span class="text-rose-600 dark:text-rose-400">Avoid ${avoidN}</span>
-                  </div>
-                </div>
-              </div>`;
+          let regLabel = 'CHOP', regCls = 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300', regBar = 'bg-amber-500', regTip = 'Selective tape — stick to tight leaders or reduced size.';
+          if ((spyR && spyR.trend === 'uptrend' && (!iwmR || iwmR.trend !== 'downtrend')) || (pct20 >= 60 && pct50 >= 55)) {
+            regLabel = 'RISK-ON'; regCls = 'bg-emerald-600 text-white'; regBar = 'bg-emerald-500'; regTip = 'Supportive tape — press top #1–#3 setups on confirmed breaks.';
+          } else if ((spyR && spyR.trend === 'downtrend') || (totalN && pct20 < 40)) {
+            regLabel = 'RISK-OFF'; regCls = 'bg-rose-600 text-white'; regBar = 'bg-rose-500'; regTip = 'Weak tape — protect capital, A+ only or stay in cash.';
           }
+          const volTag = spyR ? spyR.volRegime.replace('_', ' ').toUpperCase() : '';
+          const barPct = cnt => totalN ? ((cnt / totalN) * 100).toFixed(1) : '0';
+          bannerEl.classList.remove('hidden');
+          bannerEl.innerHTML = `
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3 items-center">
+              <div class="space-y-1.5">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="text-[10px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400 mr-1">Market Regime</span>
+                  <span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold tracking-wide ${regCls}">${regLabel}</span>
+                  ${trendBadge('SPY', spyR)}
+                  ${trendBadge('IWM', iwmR)}
+                  ${volTag ? `<span class="px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[9px] font-bold">${volTag}</span>` : ''}
+                </div>
+                <div class="flex items-center gap-2 text-[10px] text-slate-500 dark:text-slate-400 tabular">
+                  <span>Breadth &gt;EMA20: <strong class="text-slate-800 dark:text-slate-100">${pct20}%</strong></span>
+                  <span>|</span>
+                  <span>&gt;EMA50: <strong class="text-slate-800 dark:text-slate-100">${pct50}%</strong></span>
+                  <span class="hidden sm:inline">&bull; ${regTip}</span>
+                </div>
+                <div class="h-1.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                  <div class="h-full ${regBar} transition-all" style="width:${pct20}%"></div>
+                </div>
+              </div>
+              <div class="space-y-1.5">
+                <div class="flex items-center justify-between text-[10px]">
+                  <span class="font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">Watchlist Readiness (${tf.toUpperCase()})</span>
+                  <span class="font-semibold text-slate-500 dark:text-slate-400 tabular">${totalN} tickers</span>
+                </div>
+                <div class="h-2 w-full rounded-full overflow-hidden flex bg-slate-200 dark:bg-slate-800">
+                  ${aPlusN ? `<div class="h-full bg-emerald-500" style="width:${barPct(aPlusN)}%" title="A+: ${aPlusN}"></div>` : ''}
+                  ${bN ? `<div class="h-full bg-blue-500" style="width:${barPct(bN)}%" title="B: ${bN}"></div>` : ''}
+                  ${watchN ? `<div class="h-full bg-amber-400" style="width:${barPct(watchN)}%" title="Watch: ${watchN}"></div>` : ''}
+                  ${avoidN ? `<div class="h-full bg-rose-500" style="width:${barPct(avoidN)}%" title="Avoid: ${avoidN}"></div>` : ''}
+                </div>
+                <div class="flex flex-wrap gap-x-2.5 text-[10px] font-semibold tabular">
+                  <span class="text-emerald-600 dark:text-emerald-400">A+ ${aPlusN}</span>
+                  <span class="text-blue-600 dark:text-blue-400">B ${bN}</span>
+                  <span class="text-amber-600 dark:text-amber-400">Watch ${watchN}</span>
+                  <span class="text-rose-600 dark:text-rose-400">Avoid ${avoidN}</span>
+                </div>
+              </div>
+            </div>`;
         }
         renderAutoWatchlist();
 
@@ -3374,275 +3486,151 @@
           return;
         }
 
-        // Sync Cards | Finviz Grid button active styling
-        document.querySelectorAll('.pl-view-btn').forEach(vb => {
-          const active = vb.dataset.plView === (state.plannerViewMode || 'cards');
-          vb.className = `pl-view-btn px-2.5 py-1 rounded-md transition ${active ? 'font-semibold bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm' : 'font-medium text-slate-600 dark:text-slate-400'}`;
-        });
+        // Universal Finviz Grid View (always matches active timeframe: 5m, 15m, 30m, or 1D)
+        grid.className = 'grid grid-cols-1 md:grid-cols-2 gap-3';
+        grid.innerHTML = visibleAnalyzed.map(({ item, ta }) => {
+          const dBars = (item.dailyCandles && item.dailyCandles.length >= 20)
+            ? item.dailyCandles
+            : generatePlannerDailyBars(item.symbol, item.side, ta.currPrice);
+          const autoTh = computeAutoThemeForItem(item, dBars);
+          const thCls = autoTh.status === 'pass'
+            ? 'bg-emerald-600/85 text-white'
+            : autoTh.status === 'reject'
+              ? 'bg-rose-700/85 text-white'
+              : 'bg-slate-800 text-amber-300';
+          const thIcon = autoTh.status === 'pass' ? '✓' : (autoTh.status === 'reject' ? '✕' : '•');
+          const thLead = autoTh.rsLeadership === 'leading' ? 'Lead' : (autoTh.rsLeadership === 'lagging' ? 'Lag' : 'Inl');
 
-        if (state.plannerViewMode === 'grid') {
-          grid.className = 'grid grid-cols-1 md:grid-cols-2 gap-3';
-          grid.innerHTML = visibleAnalyzed.map(({ item, ta }) => {
-            const dBars = (item.dailyCandles && item.dailyCandles.length >= 20)
-              ? item.dailyCandles
-              : generatePlannerDailyBars(item.symbol, item.side, ta.currPrice);
-            const lastB = dBars[dBars.length - 1];
-            const prevB = dBars[dBars.length - 2] || lastB;
-            const chg = lastB.c - prevB.c;
-            const chgPct = prevB.c > 0 ? (chg / prevB.c) * 100 : 0;
-            const chgCls = chg >= 0 ? 'text-emerald-400' : 'text-rose-400';
-            return `
-              <div data-fv-open="${escapeHtml(item.symbol)}" class="cursor-pointer rounded-xl border border-slate-700/80 bg-[#0b1220] overflow-hidden shadow-sm hover:border-emerald-500/70 transition">
-                <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-[#0f172a] border-b border-slate-800/90 text-xs">
-                  <div class="flex items-center gap-1.5 min-w-0">
-                    ${topAPlusMap.has(item.id) ? `<span class="text-[9px] font-black px-1 py-0.5 rounded bg-amber-400 text-slate-950">#${topAPlusMap.get(item.id)}</span>` : ''}
-                    <button type="button" data-fv-star="${escapeHtml(item.id)}" aria-label="Toggle watchlist star" class="text-sm leading-none transition ${item.starred ? 'text-amber-400 scale-110' : 'text-slate-500 hover:text-amber-300'}">${item.starred ? '★' : '☆'}</button>
-                    <span class="font-bold text-white tracking-tight">${escapeHtml(item.symbol)}</span>
-                    <span class="text-[9px] font-bold px-1.5 py-0.5 rounded-full whitespace-nowrap ${ta.verdictCls}">${escapeHtml(ta.verdict.replace(' Setup', ''))}</span>
-                    <span class="text-[9px] font-bold px-1 py-0.5 rounded bg-slate-800 text-sky-300 whitespace-nowrap">ADR ${ta.adrPct.toFixed(1)}%</span>
-                    <span class="text-[9px] font-bold px-1 py-0.5 rounded whitespace-nowrap ${ta.rsRank >= 80 ? 'bg-emerald-600/80 text-white' : ta.rsRank <= 25 ? 'bg-rose-700/80 text-white' : 'bg-slate-800 text-slate-300'}">RS ${ta.rsRank}</span>
-                    ${hasScoredContext(item) ? `<span class="text-[9px] font-bold px-1 py-0.5 rounded whitespace-nowrap ${contextBadgeCls(item.context.alignmentScore)}">CTX ${item.context.alignmentScore}/6</span>` : ''}
-                  </div>
-                  <div class="font-semibold tabular whitespace-nowrap text-[11px] ${chgCls}">${chg >= 0 ? '+' : ''}${chg.toFixed(2)} (${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(2)}%)</div>
+          const activeBars = (tf !== '1D' && item.tfBars && Array.isArray(item.tfBars[tf]) && item.tfBars[tf].length >= 6)
+            ? item.tfBars[tf]
+            : ((tf !== '1D' && item.candles && item.candles.length >= 6 && item.tf === tf) ? item.candles : dBars);
+          const isShowingActiveTf = tf === '1D' || (item.tfBars && Array.isArray(item.tfBars[tf]) && item.tfBars[tf].length >= 6) || (item.candles && item.candles.length >= 6 && item.tf === tf);
+          const lastB = activeBars[activeBars.length - 1];
+          const prevB = activeBars[activeBars.length - 2] || lastB;
+          const chg = lastB.c - prevB.c;
+          const chgPct = prevB.c > 0 ? (chg / prevB.c) * 100 : 0;
+          const chgCls = chg >= 0 ? 'text-emerald-400' : 'text-rose-400';
+          const isOpen = state.openFvDetailId === item.id;
+          const sc = normalizeContext(item.context);
+
+          return `
+            <div class="rounded-xl border ${isOpen ? 'border-emerald-500' : 'border-slate-700/80'} bg-[#0b1220] overflow-hidden shadow-sm transition">
+              <div data-fv-toggle="${escapeHtml(item.id)}" class="cursor-pointer flex items-center justify-between gap-1.5 px-2.5 py-1.5 bg-[#0f172a] border-b border-slate-800/90 text-xs">
+                <div class="flex items-center gap-1 min-w-0 flex-wrap">
+                  ${topAPlusMap.has(item.id) ? `<span class="text-[9px] font-black px-1 py-0.5 rounded bg-amber-400 text-slate-950">#${topAPlusMap.get(item.id)}</span>` : ''}
+                  <button type="button" data-fv-star="${escapeHtml(item.id)}" aria-label="Toggle watchlist star" class="text-sm leading-none transition ${item.starred ? 'text-amber-400 scale-110' : 'text-slate-500 hover:text-amber-300'}">${item.starred ? '★' : '☆'}</button>
+                  <span class="font-bold text-white tracking-tight">${escapeHtml(item.symbol)}</span>
+                  <span class="text-[9px] font-bold px-1.5 py-0.5 rounded-full whitespace-nowrap ${ta.verdictCls}">${escapeHtml(ta.verdict.replace(' Setup', ''))}</span>
+                  <span class="text-[9px] font-bold px-1 py-0.5 rounded bg-slate-800 text-sky-300 whitespace-nowrap">ADR ${ta.adrPct.toFixed(1)}%</span>
+                  <span class="text-[9px] font-bold px-1 py-0.5 rounded whitespace-nowrap ${ta.rsRank >= 80 ? 'bg-emerald-600/80 text-white' : ta.rsRank <= 25 ? 'bg-rose-700/80 text-white' : 'bg-slate-800 text-slate-300'}">RS ${ta.rsRank}</span>
+                  ${autoTh.mapped ? `<span title="${escapeHtml(autoTh.tag)} · ${autoTh.peersUsed} peer(s) checked" class="text-[9px] font-bold px-1 py-0.5 rounded whitespace-nowrap ${thCls}">${escapeHtml(autoTh.short)} ${thIcon} ${thLead}</span>` : ''}
                 </div>
+                <div class="flex items-center gap-1.5 shrink-0">
+                  <span class="font-semibold tabular whitespace-nowrap text-[11px] ${chgCls}">${chgPct >= 0 ? '+' : ''}${chgPct.toFixed(2)}%</span>
+                  <button type="button" data-fv-del="${escapeHtml(item.id)}" aria-label="Remove ticker" class="text-slate-500 hover:text-rose-400 text-sm leading-none px-0.5">&times;</button>
+                </div>
+              </div>
+              <div data-fv-toggle="${escapeHtml(item.id)}" class="cursor-pointer relative">
                 <canvas data-fv-canvas="${escapeHtml(item.id)}" class="w-full h-[195px] sm:h-[210px] block"></canvas>
-              </div>`;
-          }).join('');
-
-          visibleAnalyzed.forEach(({ item, ta }) => {
-            const c = grid.querySelector(`canvas[data-fv-canvas="${CSS.escape(item.id)}"]`);
-            const dBars = (item.dailyCandles && item.dailyCandles.length >= 20)
-              ? item.dailyCandles
-              : generatePlannerDailyBars(item.symbol, item.side, ta.currPrice);
-            const gridBars = (state.plannerTf !== '1D' && item.candles && item.candles.length >= 10)
-              ? item.candles
-              : dBars;
-            const gridTf = (state.plannerTf !== '1D' && item.candles && item.candles.length >= 10)
-              ? state.plannerTf
-              : '1D';
-            if (c) drawFinvizGridCanvas(c, item, gridBars, gridTf);
-          });
-          grid.querySelectorAll('button[data-fv-star]').forEach(sb => {
-            sb.addEventListener('click', e => {
-              e.stopPropagation();
-              const target = state.plannerItems.find(x => x.id === sb.dataset.fvStar);
-              if (!target) return;
-              target.starred = !target.starred;
-              saveState();
-              renderPlanner();
-            });
-          });
-          grid.querySelectorAll('[data-fv-open]').forEach(card => {
-            card.addEventListener('click', () => {
-              state.plannerSearch = card.dataset.fvOpen;
-              state.plannerViewMode = 'cards';
-              renderPlanner();
-            });
-          });
-          if (window.lucide) lucide.createIcons();
-          return;
-        }
-        grid.className = 'grid grid-cols-1 xl:grid-cols-2 gap-4';
-
-        grid.innerHTML = visibleAnalyzed.map(({ item, mode, ta }) => `
-          <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-sm space-y-3">
-            <!-- Header -->
-            <div class="flex items-center justify-between gap-2">
-              <div class="flex items-center gap-1.5 min-w-0">
-                ${topAPlusMap.has(item.id) ? `<span class="text-[10px] font-black px-1.5 py-0.5 rounded-md bg-amber-400 text-slate-950 tracking-tight">#${topAPlusMap.get(item.id)}</span>` : ''}
-                <span class="text-base font-bold text-slate-900 dark:text-white tracking-tight">${escapeHtml(item.symbol)}</span>
-                <span class="text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">${escapeHtml(item.side)}</span>
-                <span class="text-[10px] font-bold px-2 py-0.5 rounded-full whitespace-nowrap ${ta.verdictCls}">${ta.verdict} (${ta.score})</span>
+                ${!isShowingActiveTf && tf !== '1D' ? `<div class="absolute top-5 left-2 px-1.5 py-0.5 rounded bg-amber-500/90 text-slate-950 text-[9px] font-bold">Tap Refresh for ${tf} bars</div>` : ''}
               </div>
-              <div class="flex items-center gap-1 shrink-0">
-                <button type="button" data-pl-star="${escapeHtml(item.id)}" aria-label="Toggle watchlist star" class="h-7 w-7 rounded-lg hover:bg-amber-50 dark:hover:bg-amber-950/40 text-sm leading-none inline-flex items-center justify-center transition ${item.starred ? 'text-amber-400' : 'text-slate-400 hover:text-amber-400'}">${item.starred ? '★' : '☆'}</button>
-                <button type="button" data-pl-to-chart="${escapeHtml(item.id)}" class="h-7 px-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap transition">Chart</button>
-                <button type="button" data-pl-del="${escapeHtml(item.id)}" aria-label="Remove setup" class="h-7 w-7 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/50 text-slate-400 hover:text-rose-600 inline-flex items-center justify-center transition">&times;</button>
-              </div>
-            </div>
-
-            <!-- Entry Mode Toggle (Breakout vs Pullback) -->
-            <div class="flex items-center justify-between gap-2 flex-wrap">
-              <div class="inline-flex rounded-lg bg-slate-100 dark:bg-slate-800 p-0.5 text-[11px]">
-                <button type="button" data-pl-mode="breakout" data-pl-id="${escapeHtml(item.id)}" class="px-2.5 py-1 rounded-md transition ${mode === 'breakout' ? 'font-semibold bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm' : 'font-medium text-slate-500 dark:text-slate-400'}">Breakout Entry</button>
-                <button type="button" data-pl-mode="pullback" data-pl-id="${escapeHtml(item.id)}" class="px-2.5 py-1 rounded-md transition ${mode === 'pullback' ? 'font-semibold bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm' : 'font-medium text-slate-500 dark:text-slate-400'}">Pullback Entry</button>
-              </div>
-              <div class="flex items-center gap-1.5">
-                <button type="button" data-pl-cat="${escapeHtml(item.id)}" title="Flag confirmed news/earnings/catalyst" class="h-6 px-2 rounded-md border text-[10px] font-semibold transition ${item.hasCatalyst ? 'border-amber-400 bg-amber-100 text-amber-900 dark:bg-amber-950/70 dark:text-amber-300 dark:border-amber-700' : (ta.catalystLabel ? 'border-emerald-300 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800' : 'border-slate-200 dark:border-slate-700 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200')}">${item.hasCatalyst ? '★ Catalyst' : (ta.catalystLabel ? `★ ${ta.catalystLabel}` : '+ Cat')}</button>
-                <button type="button" data-pl-ctx="${escapeHtml(item.id)}" title="Score Theme, Sentiment & Regime context" class="h-6 px-2 rounded-md border text-[10px] font-bold transition ${hasScoredContext(item) ? contextBadgeCls(item.context.alignmentScore) + ' border-transparent' : 'border-slate-200 dark:border-slate-700 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200'}">${hasScoredContext(item) ? `CTX ${item.context.alignmentScore}/6` : '+ Ctx'}</button>
-                <span class="text-[11px] font-semibold text-slate-500 dark:text-slate-400 tabular">Size: <strong class="text-slate-900 dark:text-white">${ta.shares} sh</strong> ($${Math.round(ta.posValue).toLocaleString()})${ta.cashCapped ? ' <span class="text-[9px] font-bold text-amber-600 dark:text-amber-400">CAP</span>' : ''}</span>
-              </div>
-            </div>
-
-            ${state.openCtxCardId === item.id ? (() => {
-              const sc = normalizeContext(item.context);
-              return `
-              <div class="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/90 dark:bg-slate-800/60 p-2.5 space-y-2 text-[10px]">
-                <div class="flex items-center justify-between">
-                  <span class="font-bold uppercase tracking-wide text-slate-600 dark:text-slate-300">Context Filter (0–6)</span>
-                  <span class="px-1.5 py-0.5 rounded-full font-bold ${contextBadgeCls(sc.alignmentScore)}">${sc.alignmentScore}/6</span>
+              ${isOpen ? `
+              <div class="border-t border-slate-800 bg-[#0f172a] p-2.5 space-y-2 text-[10px] text-slate-200">
+                <div class="grid grid-cols-3 gap-1.5 text-center tabular">
+                  <div class="rounded-lg bg-blue-950/50 border border-blue-800/50 p-1.5">
+                    <div class="text-[9px] text-blue-300 font-semibold uppercase">Entry</div>
+                    <div class="font-bold text-white">$${ta.entry.toFixed(2)}</div>
+                    <div class="text-[9px] text-slate-400">${ta.shares} sh</div>
+                  </div>
+                  <div class="rounded-lg bg-rose-950/50 border border-rose-800/50 p-1.5">
+                    <div class="text-[9px] text-rose-300 font-semibold uppercase">Stop (1R)</div>
+                    <div class="font-bold text-rose-300">$${ta.stop.toFixed(2)}</div>
+                    <div class="text-[9px] text-slate-400">-$${Math.round(ta.maxLoss)}</div>
+                  </div>
+                  <div class="rounded-lg bg-emerald-950/50 border border-emerald-800/50 p-1.5">
+                    <div class="text-[9px] text-emerald-300 font-semibold uppercase">Target (2R)</div>
+                    <div class="font-bold text-emerald-300">$${ta.target2R.toFixed(2)}</div>
+                    <div class="text-[9px] text-slate-400">+$${Math.round(ta.maxReward)}</div>
+                  </div>
                 </div>
-                <div class="grid grid-cols-3 gap-1.5">
-                  <label class="space-y-0.5"><span class="text-slate-500 dark:text-slate-400 font-semibold">Theme</span>
-                    <select data-pl-ctx-field="theme.status" data-pl-id="${escapeHtml(item.id)}" class="w-full h-7 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1 font-semibold">
-                      <option value="pass" ${sc.theme.status === 'pass' ? 'selected' : ''}>Pass (2)</option>
-                      <option value="caution" ${sc.theme.status === 'caution' ? 'selected' : ''}>Caution (1)</option>
-                      <option value="reject" ${sc.theme.status === 'reject' ? 'selected' : ''}>Reject (0)</option>
-                    </select>
+                <div class="flex flex-wrap items-center justify-between gap-1.5 px-2 py-1 rounded bg-slate-900/90 border border-slate-800 text-[10px]">
+                  <span><strong>Theme:</strong> ${autoTh.mapped ? `${escapeHtml(autoTh.tag)} (${autoTh.status.toUpperCase()} · ${autoTh.rsLeadership}${autoTh.ownRet !== null ? `, 20D ${autoTh.ownRet >= 0 ? '+' : ''}${autoTh.ownRet.toFixed(1)}%` : ''}${autoTh.peerAvgRet !== null ? ` vs peers ${autoTh.peerAvgRet >= 0 ? '+' : ''}${autoTh.peerAvgRet.toFixed(1)}%` : ''})` : 'Unmapped'}</span>
+                  <span class="text-slate-400">$${ta.dVolM >= 10 ? Math.round(ta.dVolM) : ta.dVolM.toFixed(1)}M/d · RVOL ${ta.rvol.toFixed(1)}×</span>
+                </div>
+                <div class="grid grid-cols-2 gap-1.5">
+                  <label class="space-y-0.5"><span class="text-slate-400 font-semibold">Theme Tag Override</span>
+                    <input type="text" data-fv-ctx="theme.tag" data-pl-id="${escapeHtml(item.id)}" value="${escapeHtml(sc.theme.tag || (autoTh.mapped ? autoTh.tag : ''))}" placeholder="e.g., Equipment Rental" class="w-full h-7 px-2 rounded border border-slate-700 bg-slate-950 text-white" />
                   </label>
-                  <label class="space-y-0.5"><span class="text-slate-500 dark:text-slate-400 font-semibold">Sentiment</span>
-                    <select data-pl-ctx-field="sentiment.status" data-pl-id="${escapeHtml(item.id)}" class="w-full h-7 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1 font-semibold">
+                  <label class="space-y-0.5"><span class="text-slate-400 font-semibold">Sentiment (Manual)</span>
+                    <select data-fv-ctx="sentiment.status" data-pl-id="${escapeHtml(item.id)}" class="w-full h-7 rounded border border-slate-700 bg-slate-950 px-1.5 font-semibold text-white">
                       <option value="pass" ${sc.sentiment.status === 'pass' ? 'selected' : ''}>Pass (2)</option>
                       <option value="caution" ${sc.sentiment.status === 'caution' ? 'selected' : ''}>Caution (1)</option>
                       <option value="reject" ${sc.sentiment.status === 'reject' ? 'selected' : ''}>Reject (0)</option>
                     </select>
                   </label>
-                  <label class="space-y-0.5"><span class="text-slate-500 dark:text-slate-400 font-semibold">Regime</span>
-                    <select data-pl-ctx-field="regime.status" data-pl-id="${escapeHtml(item.id)}" class="w-full h-7 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1 font-semibold">
-                      <option value="pass" ${sc.regime.status === 'pass' ? 'selected' : ''}>Pass (2)</option>
-                      <option value="caution" ${sc.regime.status === 'caution' ? 'selected' : ''}>Caution (1)</option>
-                      <option value="reject" ${sc.regime.status === 'reject' ? 'selected' : ''}>Reject (0)</option>
-                    </select>
-                  </label>
                 </div>
-                <div class="grid grid-cols-2 gap-1.5">
-                  <input type="text" data-pl-ctx-field="theme.tag" data-pl-id="${escapeHtml(item.id)}" value="${escapeHtml(sc.theme.tag)}" placeholder="Theme tag (AI Power…)" class="h-7 px-2 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900" />
-                  <select data-pl-ctx-field="regime.indexTrend" data-pl-id="${escapeHtml(item.id)}" class="h-7 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-1.5">
-                    <option value="uptrend" ${sc.regime.indexTrend === 'uptrend' ? 'selected' : ''}>Index Uptrend</option>
-                    <option value="chop" ${sc.regime.indexTrend === 'chop' ? 'selected' : ''}>Index Chop</option>
-                    <option value="downtrend" ${sc.regime.indexTrend === 'downtrend' ? 'selected' : ''}>Index Downtrend</option>
-                  </select>
-                </div>
-              </div>`;
-            })() : ''}
+              </div>` : ''}
+            </div>`;
+        }).join('');
 
-            ${!(item.candles && item.candles.length >= 6 && item.tf === tf) ? `
-            <div class="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-amber-300/80 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 text-[10px] sm:text-[11px] text-amber-800 dark:text-amber-300">
-              <span><strong>Simulated preview</strong> — not live market prices.</span>
-              <button type="button" data-pl-open-api class="font-bold underline underline-offset-2 whitespace-nowrap shrink-0">Connect API</button>
-            </div>` : ''}
-            <!-- Clean Position-Box Chart -->
-            <div class="rounded-xl border border-slate-200/80 dark:border-slate-800 overflow-hidden">
-              <canvas data-pl-canvas="${escapeHtml(item.id)}" class="w-full h-[250px] sm:h-[265px] block"></canvas>
-            </div>
+        visibleAnalyzed.forEach(({ item, ta }) => {
+          const c = grid.querySelector(`canvas[data-fv-canvas="${CSS.escape(item.id)}"]`);
+          const dBars = (item.dailyCandles && item.dailyCandles.length >= 20)
+            ? item.dailyCandles
+            : generatePlannerDailyBars(item.symbol, item.side, ta.currPrice);
+          const tfCached = (tf !== '1D' && item.tfBars && Array.isArray(item.tfBars[tf]) && item.tfBars[tf].length >= 6) ? item.tfBars[tf] : null;
+          const gridBars = tfCached || ((tf !== '1D' && item.candles && item.candles.length >= 6 && item.tf === tf) ? item.candles : dBars);
+          const gridTf = (tfCached || (tf !== '1D' && item.candles && item.candles.length >= 6 && item.tf === tf)) ? tf : '1D';
+          if (c) drawFinvizGridCanvas(c, item, gridBars, gridTf);
+        });
 
-            <!-- Clear 3-Step Execution Plan -->
-            <div class="grid grid-cols-3 gap-2 text-xs tabular">
-              <div class="rounded-xl border border-blue-200/80 dark:border-blue-900/60 bg-blue-50/60 dark:bg-blue-950/30 p-2.5">
-                <div class="text-[10px] font-semibold uppercase tracking-wide text-blue-700 dark:text-blue-300">Entry</div>
-                <div class="text-sm font-bold text-slate-900 dark:text-white mt-0.5">$${ta.entry.toFixed(2)}</div>
-                <div class="text-[10px] text-slate-500 dark:text-slate-400 truncate">${escapeHtml(ta.entryLabel)}</div>
-              </div>
-              <div class="rounded-xl border border-rose-200/80 dark:border-rose-900/60 bg-rose-50/60 dark:bg-rose-950/30 p-2.5">
-                <div class="text-[10px] font-semibold uppercase tracking-wide text-rose-700 dark:text-rose-300">Risk (1R)</div>
-                <div class="text-sm font-bold text-rose-700 dark:text-rose-300 mt-0.5">$${ta.stop.toFixed(2)}</div>
-                <div class="text-[10px] text-slate-500 dark:text-slate-400">-$${ta.riskPerShare.toFixed(2)}/sh &bull; -$${Math.round(ta.maxLoss)}</div>
-              </div>
-              <div class="rounded-xl border border-emerald-200/80 dark:border-emerald-900/60 bg-emerald-50/60 dark:bg-emerald-950/30 p-2.5">
-                <div class="text-[10px] font-semibold uppercase tracking-wide text-emerald-700 dark:text-emerald-300">Target (2R)</div>
-                <div class="text-sm font-bold text-emerald-700 dark:text-emerald-300 mt-0.5">$${ta.target2R.toFixed(2)}</div>
-                <div class="text-[10px] text-slate-500 dark:text-slate-400">+$${Math.round(ta.maxReward)} reward</div>
-              </div>
-            </div>
-
-            <!-- Daily HTF Context Bar -->
-            <div class="flex flex-wrap items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-50 dark:bg-slate-800/70 border border-slate-200/70 dark:border-slate-700/70 text-[10px] sm:text-[11px] tabular">
-              <span class="inline-flex items-center gap-1.5 font-semibold ${ta.htf.trendAlign === 'aligned' ? 'text-emerald-700 dark:text-emerald-400' : ta.htf.trendAlign === 'against' ? 'text-rose-600 dark:text-rose-400' : 'text-amber-700 dark:text-amber-400'}">
-                <span>Daily: ${escapeHtml(ta.htf.trend)}</span>
-                <span class="px-1.5 py-0.5 rounded text-[9px] font-bold uppercase tracking-wide ${ta.htf.mtfLevel === 'full' ? 'bg-emerald-600 text-white' : ta.htf.mtfLevel === 'partial' ? 'bg-amber-200 text-amber-900 dark:bg-amber-900/70 dark:text-amber-200' : 'bg-rose-600 text-white'}">${escapeHtml(ta.htf.mtfLabel)}</span>
-              </span>
-              <span class="text-slate-500 dark:text-slate-400">ADR <strong class="text-slate-800 dark:text-slate-100">${ta.adrPct.toFixed(1)}%</strong> &bull; $${ta.dVolM >= 10 ? Math.round(ta.dVolM) : ta.dVolM.toFixed(1)}M/d &bull; <strong class="${ta.rsRank >= 80 ? 'text-emerald-600 dark:text-emerald-400' : ta.rsRank <= 25 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-800 dark:text-slate-100'}">RS ${ta.rsRank}</strong></span>
-              <span class="text-slate-500 dark:text-slate-400">${item.side === 'LONG' ? 'Next Res' : 'Next Sup'}: <strong class="text-slate-800 dark:text-slate-100">$${ta.htf.nextWall.toFixed(2)}</strong> (${ta.htf.roomR.toFixed(1)}R room)</span>
-            </div>
-
-            <!-- Score Breakdown Chips -->
-            <div class="flex flex-wrap gap-1">
-              ${ta.factors.map(f => `<span class="px-1.5 py-0.5 rounded-md text-[10px] font-semibold tabular ${f.delta > 0 ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300' : f.delta < 0 ? 'bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300' : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'}">${escapeHtml(f.label)} ${f.delta > 0 ? '+' : ''}${f.delta}</span>`).join('')}
-            </div>
-
-            ${ta.failedGates && ta.failedGates.length ? `
-            <div class="flex flex-wrap gap-1 px-2.5 py-1.5 rounded-lg border border-amber-300/80 dark:border-amber-800/70 bg-amber-50/80 dark:bg-amber-950/40 text-[10px] font-semibold text-amber-800 dark:text-amber-300">
-              <span>Blocked from A+/B:</span>
-              <span>${ta.failedGates.map(g => escapeHtml(g)).join(' · ')}</span>
-            </div>` : ''}
-
-            <!-- Concise Rationale -->
-            <ul class="space-y-1 text-[11px] sm:text-xs text-slate-600 dark:text-slate-300 list-disc pl-4">
-              ${ta.reasons.map(r => `<li>${r}</li>`).join('')}
-            </ul>
-
-            <div class="text-[10px] text-slate-400 dark:text-slate-500 pt-0.5 border-t border-slate-100 dark:border-slate-800">
-              Pre-trade check: verify bid-ask spread &le;15% of risk/sh and no active offering/dilution or imminent earnings.
-            </div>
-          </div>
-        `).join('');
-
-        visibleAnalyzed.forEach(({ item, bars, ta }) => {
-          const canvas = grid.querySelector(`canvas[data-pl-canvas="${CSS.escape(item.id)}"]`);
-          if (canvas) drawPlannerCanvas(canvas, item, bars, ta, tf);
-
-          grid.querySelectorAll(`button[data-pl-id="${CSS.escape(item.id)}"]`).forEach(mb => {
-            mb.addEventListener('click', () => {
-              item.entryMode = mb.dataset.plMode;
-              saveState();
-              renderPlanner();
-            });
-          });
-
-          const starBtn = grid.querySelector(`button[data-pl-star="${CSS.escape(item.id)}"]`);
-          if (starBtn) starBtn.addEventListener('click', () => {
-            item.starred = !item.starred;
+        grid.querySelectorAll('button[data-fv-star]').forEach(sb => {
+          sb.addEventListener('click', e => {
+            e.stopPropagation();
+            const target = state.plannerItems.find(x => x.id === sb.dataset.fvStar);
+            if (!target) return;
+            target.starred = !target.starred;
             saveState();
             renderPlanner();
-          });
-
-          const catBtn = grid.querySelector(`button[data-pl-cat="${CSS.escape(item.id)}"]`);
-          if (catBtn) catBtn.addEventListener('click', () => {
-            item.hasCatalyst = !item.hasCatalyst;
-            saveState();
-            renderPlanner();
-          });
-
-          const ctxBtn = grid.querySelector(`button[data-pl-ctx="${CSS.escape(item.id)}"]`);
-          if (ctxBtn) ctxBtn.addEventListener('click', () => {
-            state.openCtxCardId = state.openCtxCardId === item.id ? null : item.id;
-            renderPlanner();
-          });
-          grid.querySelectorAll(`[data-pl-ctx-field][data-pl-id="${CSS.escape(item.id)}"]`).forEach(el => {
-            el.addEventListener('change', () => {
-              const ctx = normalizeContext(item.context);
-              const [grp, key] = el.dataset.plCtxField.split('.');
-              ctx[grp][key] = el.value;
-              ctx.alignmentScore = calcContextScore(ctx);
-              item.context = ctx;
-              saveState();
-              renderPlanner();
-            });
-          });
-
-          const delBtn = grid.querySelector(`button[data-pl-del="${CSS.escape(item.id)}"]`);
-          if (delBtn) delBtn.addEventListener('click', () => {
-            state.plannerItems = state.plannerItems.filter(x => x.id !== item.id);
-            saveState();
-            renderPlanner();
-          });
-
-          const chartBtn = grid.querySelector(`button[data-pl-to-chart="${CSS.escape(item.id)}"]`);
-          if (chartBtn) chartBtn.addEventListener('click', () => {
-            document.getElementById('tc-symbol').value = item.symbol;
-            document.getElementById('tc-side').value = item.side;
-            document.getElementById('tc-date').value = TODAY_STR;
-            document.getElementById('tc-entry-price').value = ta.entry.toFixed(2);
-            document.getElementById('tc-exit-price').value = ta.target2R.toFixed(2);
-            document.getElementById('tc-qty').value = ta.shares || 100;
-            openModal('trade-chart-modal');
           });
         });
-        grid.querySelectorAll('button[data-pl-open-api]').forEach(ab => {
-          ab.addEventListener('click', () => {
-            const btn = document.getElementById('btn-open-api');
-            if (btn) btn.click();
-            else openModal('api-modal');
+        grid.querySelectorAll('button[data-fv-del]').forEach(db => {
+          db.addEventListener('click', e => {
+            e.stopPropagation();
+            state.plannerItems = state.plannerItems.filter(x => x.id !== db.dataset.fvDel);
+            if (state.openFvDetailId === db.dataset.fvDel) state.openFvDetailId = null;
+            saveState();
+            renderPlanner();
+          });
+        });
+        grid.querySelectorAll('[data-fv-toggle]').forEach(el => {
+          el.addEventListener('click', () => {
+            const id = el.dataset.fvToggle;
+            state.openFvDetailId = state.openFvDetailId === id ? null : id;
+            renderPlanner();
+          });
+        });
+        grid.querySelectorAll('[data-fv-ctx]').forEach(el => {
+          el.addEventListener('change', () => {
+            const item = state.plannerItems.find(x => x.id === el.dataset.plId);
+            if (!item) return;
+            const ctx = normalizeContext(item.context);
+            const [grp, key] = el.dataset.fvCtx.split('.');
+            ctx[grp][key] = el.value;
+            const dBars = (item.dailyCandles && item.dailyCandles.length >= 20) ? item.dailyCandles : null;
+            const autoTh = computeAutoThemeForItem(item, dBars);
+            ctx.theme.status = autoTh.status;
+            ctx.theme.peerBasketConfirmed = autoTh.peerBasketConfirmed;
+            ctx.theme.rsLeadership = autoTh.rsLeadership;
+            if (state.regimeCache && state.regimeCache.SPY) {
+              ctx.regime.indexTrend = state.regimeCache.SPY.trend;
+              ctx.regime.volRegime = state.regimeCache.SPY.volRegime;
+              ctx.regime.status = state.regimeCache.SPY.trend === 'uptrend' ? 'pass' : (state.regimeCache.SPY.trend === 'downtrend' ? 'reject' : 'caution');
+            }
+            ctx.alignmentScore = calcContextScore(ctx);
+            item.context = ctx;
+            saveState();
+            renderPlanner();
           });
         });
         if (window.lucide) lucide.createIcons();
@@ -5548,6 +5536,19 @@
               b.className = `pl-tf-btn px-2.5 py-1 rounded-md transition ${on ? 'font-semibold bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm' : 'font-medium text-slate-600 dark:text-slate-400'}`;
             });
             renderPlanner();
+            const hasKey = (state.apiProvider === 'alpaca' && hasAlpacaKeys()) || getTdKey();
+            if (hasKey && state.plannerItems.length) {
+              const need = state.plannerItems.filter(it => !(it.tfBars && Array.isArray(it.tfBars[state.plannerTf]) && it.tfBars[state.plannerTf].length >= 6));
+              if (need.length) {
+                (async () => {
+                  let ok = 0;
+                  for (const it of need) {
+                    try { if (await fetchPlannerBarsForItem(it)) ok++; } catch (e) {}
+                  }
+                  if (ok) { saveState(); renderPlanner(); }
+                })();
+              }
+            }
           });
         });
         document.getElementById('pl-risk-r').addEventListener('input', e => {
@@ -5676,6 +5677,30 @@
                 if (await fetchPlannerBarsForItem(item)) ok++;
               } catch (itemErr) {
                 failed.push(item.symbol);
+              }
+            }
+            if (state.apiProvider === 'alpaca' && hasAlpacaKeys()) {
+              if (!state.peerDailyCache) state.peerDailyCache = {};
+              if (!state.regimeCache) state.regimeCache = {};
+              for (const idxSym of ['SPY', 'IWM']) {
+                try {
+                  const idxBars = await fetchAlpacaBars(idxSym, '1D', 60);
+                  if (idxBars && idxBars.length >= 25) {
+                    state.peerDailyCache[idxSym] = idxBars;
+                    state.regimeCache[idxSym] = computeRegimeFromBars(idxBars);
+                  }
+                } catch (e) {}
+              }
+              const peerSet = new Set();
+              state.plannerItems.forEach(it => {
+                const grp = findThemeForSymbol(it.symbol);
+                if (grp) grp.peers.forEach(p => { if (p !== it.symbol && !getDailyBarsForAnySymbol(p)) peerSet.add(p); });
+              });
+              for (const pSym of Array.from(peerSet).slice(0, 12)) {
+                try {
+                  const pb = await fetchAlpacaBars(pSym, '1D', 35);
+                  if (pb && pb.length >= 15) state.peerDailyCache[pSym] = pb;
+                } catch (e) {}
               }
             }
             saveState();
