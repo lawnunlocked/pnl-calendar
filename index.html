@@ -408,6 +408,9 @@
             <h3 class="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Context Alignment Edge (Theme · Sentiment · Regime)</h3>
             <span class="text-[11px] text-slate-400">Separates bad entries from bad market environments</span>
           </div>
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 items-center">
+            <div class="h-[180px]"><canvas id="chart-context-edge"></canvas></div>
+            <div class="overflow-x-auto">
           <table class="w-full text-xs text-left">
             <thead>
               <tr class="border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
@@ -420,6 +423,8 @@
             </thead>
             <tbody id="context-table-body" class="divide-y divide-slate-100 dark:divide-slate-800/80 tabular"></tbody>
           </table>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -590,6 +595,7 @@
         <div id="pl-auto-wl-panel" class="hidden rounded-xl border border-amber-300/80 dark:border-amber-800/70 bg-amber-50/50 dark:bg-amber-950/20 p-3 space-y-2"></div>
 
         <div id="pl-refresh-status" class="hidden rounded-xl border px-3 py-2 text-xs font-medium flex items-start justify-between gap-2"></div>
+        <div id="pl-context-banner" class="rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/80 dark:bg-slate-900/70 p-3 space-y-2.5"></div>
         <div id="pl-cards-grid" class="grid grid-cols-1 xl:grid-cols-2 gap-4"></div>
       </div>
     </section>
@@ -1233,7 +1239,7 @@
         plannerAutoWlOpen: false,
         plannerViewMode: 'cards',
         plannerOnlyStarred: false,
-        charts: { equity: null, drawdown: null, daily: null, weekday: null, frequency: null, grade: null }
+        charts: { equity: null, drawdown: null, daily: null, weekday: null, frequency: null, grade: null, context: null }
       };
 
       // Storage helpers (wrapped in try/catch for sandbox safety)
@@ -3255,6 +3261,98 @@
         }
         // Cache latest evaluated verdicts for quick 1-tap pruning
         window._lastPlAnalyzed = analyzed;
+        // Render Today's Tape visual Context & Breadth Banner (Regime · Theme Leaders · Readiness)
+        const bannerEl = document.getElementById('pl-context-banner');
+        if (bannerEl) {
+          const totalN = analyzed.length;
+          if (!totalN) {
+            bannerEl.classList.add('hidden');
+          } else {
+            bannerEl.classList.remove('hidden');
+            const aboveEma20 = analyzed.filter(x => x.ta.htf && x.ta.htf.ema20 > 0 && x.ta.currPrice > x.ta.htf.ema20).length;
+            const aboveEma50 = analyzed.filter(x => x.ta.htf && x.ta.htf.ema50 > 0 && x.ta.currPrice > x.ta.htf.ema50).length;
+            const pct20 = Math.round((aboveEma20 / totalN) * 100);
+            const pct50 = Math.round((aboveEma50 / totalN) * 100);
+            const aPlusN = analyzed.filter(x => x.ta.verdict === 'A+ Setup').length;
+            const bN = analyzed.filter(x => x.ta.verdict === 'B Setup').length;
+            const watchN = analyzed.filter(x => x.ta.verdict.startsWith('Watch')).length;
+            const avoidN = analyzed.filter(x => x.ta.verdict === 'Avoid').length;
+
+            // Regime derived automatically from loaded watchlist breadth
+            let regLabel = 'CHOP', regCls = 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300', regBar = 'bg-amber-500', regTip = 'Selective tape — stick to top tight bases or smaller size.';
+            if (pct20 >= 60 && pct50 >= 55) {
+              regLabel = 'RISK-ON'; regCls = 'bg-emerald-600 text-white'; regBar = 'bg-emerald-500'; regTip = 'Broad uptrend — press top #1–#3 leaders on confirmed breaks.';
+            } else if (pct20 < 40) {
+              regLabel = 'RISK-OFF'; regCls = 'bg-rose-600 text-white'; regBar = 'bg-rose-500'; regTip = 'Weak breadth — protect cash, demand A+ only or sit out.';
+            }
+
+            // Theme Leaders from scored setups
+            const themeMap = {};
+            analyzed.forEach(({ item }) => {
+              if (!hasScoredContext(item)) return;
+              const tag = (item.context.theme && item.context.theme.tag || '').trim();
+              if (!tag) return;
+              if (!themeMap[tag]) themeMap[tag] = { tag, count: 0, sum: 0 };
+              themeMap[tag].count += 1;
+              themeMap[tag].sum += item.context.alignmentScore;
+            });
+            const topThemes = Object.values(themeMap)
+              .map(t => ({ ...t, avg: t.sum / t.count }))
+              .sort((a, b) => b.avg - a.avg || b.count - a.count)
+              .slice(0, 4);
+
+            const barPct = cnt => ((cnt / totalN) * 100).toFixed(1);
+            bannerEl.innerHTML = `
+              <div class="grid grid-cols-1 md:grid-cols-3 gap-3 items-center">
+                <div class="space-y-1.5">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-[10px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">Market Regime</span>
+                    <span class="px-2 py-0.5 rounded-full text-[10px] font-extrabold tracking-wide ${regCls}">${regLabel}</span>
+                  </div>
+                  <div class="flex items-center gap-2 text-[10px] text-slate-600 dark:text-slate-300 tabular">
+                    <span>&gt;EMA20: <strong>${pct20}%</strong></span>
+                    <span class="text-slate-300 dark:text-slate-600">|</span>
+                    <span>&gt;EMA50: <strong>${pct50}%</strong></span>
+                  </div>
+                  <div class="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+                    <div class="h-full ${regBar} transition-all" style="width:${pct20}%"></div>
+                  </div>
+                  <div class="text-[10px] text-slate-500 dark:text-slate-400">${regTip}</div>
+                </div>
+
+                <div class="space-y-1.5">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-[10px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">Theme Leaders</span>
+                    <span class="text-[10px] text-slate-400">From +Ctx tags</span>
+                  </div>
+                  <div class="flex flex-wrap gap-1.5">
+                    ${topThemes.length
+                      ? topThemes.map(t => `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-semibold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200">${escapeHtml(t.tag)} <strong class="${t.avg >= 5 ? 'text-emerald-600 dark:text-emerald-400' : t.avg >= 3 ? 'text-amber-600 dark:text-amber-400' : 'text-rose-600 dark:text-rose-400'}">${t.avg.toFixed(1)}</strong></span>`).join('')
+                      : `<span class="text-[10px] text-slate-400">Tag themes via <strong>+ Ctx</strong> on any setup card to see leading groups here.</span>`}
+                  </div>
+                </div>
+
+                <div class="space-y-1.5">
+                  <div class="flex items-center justify-between gap-2">
+                    <span class="text-[10px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">Watchlist Readiness</span>
+                    <span class="text-[10px] font-semibold text-slate-500 dark:text-slate-400 tabular">${totalN} tickers</span>
+                  </div>
+                  <div class="h-2.5 w-full rounded-full overflow-hidden flex bg-slate-200 dark:bg-slate-800">
+                    ${aPlusN ? `<div class="h-full bg-emerald-500" style="width:${barPct(aPlusN)}%" title="A+: ${aPlusN}"></div>` : ''}
+                    ${bN ? `<div class="h-full bg-blue-500" style="width:${barPct(bN)}%" title="B: ${bN}"></div>` : ''}
+                    ${watchN ? `<div class="h-full bg-amber-400" style="width:${barPct(watchN)}%" title="Watch: ${watchN}"></div>` : ''}
+                    ${avoidN ? `<div class="h-full bg-rose-500" style="width:${barPct(avoidN)}%" title="Avoid: ${avoidN}"></div>` : ''}
+                  </div>
+                  <div class="flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px] font-semibold tabular">
+                    <span class="text-emerald-600 dark:text-emerald-400">A+ ${aPlusN}</span>
+                    <span class="text-blue-600 dark:text-blue-400">B ${bN}</span>
+                    <span class="text-amber-600 dark:text-amber-400">Watch ${watchN}</span>
+                    <span class="text-rose-600 dark:text-rose-400">Avoid ${avoidN}</span>
+                  </div>
+                </div>
+              </div>`;
+          }
+        }
         renderAutoWatchlist();
 
         const starredCount = state.plannerItems.filter(x => x.starred).length;
@@ -4350,6 +4448,35 @@
                   <td class="py-2 pl-2 text-right font-semibold ${b.total >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}">${fmtCurrency(b.total)}</td>
                 </tr>`).join('')
             : '<tr><td colspan="5" class="py-6 text-center text-slate-400">Score context on any logged day to compare edge by market environment.</td></tr>';
+       
+          const ctxCanvas = document.getElementById('chart-context-edge');
+          if (ctxCanvas && window.Chart) {
+            if (state.charts.context) { try { state.charts.context.destroy(); } catch (e) {} }
+            const order = [buckets.aligned, buckets.mixed, buckets.low, buckets.unscored];
+            const isDarkCtx = document.documentElement.classList.contains('dark');
+            state.charts.context = new Chart(ctxCanvas, {
+              type: 'bar',
+              data: {
+                labels: ['Aligned 5–6', 'Mixed 3–4', 'Fight 0–2', 'Unscored'],
+                datasets: [{
+                  label: 'Net P&L',
+                  data: order.map(b => Number(b.total.toFixed(2))),
+                  backgroundColor: ['rgba(16,185,129,0.85)', 'rgba(245,158,11,0.85)', 'rgba(244,63,94,0.85)', 'rgba(148,163,184,0.55)'],
+                  borderRadius: 6,
+                  maxBarThickness: 44
+                }]
+              },
+              options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                plugins: { legend: { display: false } },
+                scales: {
+                  x: { grid: { display: false }, ticks: { color: isDarkCtx ? '#cbd5e1' : '#475569', font: { size: 10, weight: '600' } } },
+                  y: { grid: { color: isDarkCtx ? 'rgba(148,163,184,0.14)' : 'rgba(100,116,139,0.14)' }, ticks: { color: isDarkCtx ? '#94a3b8' : '#64748b', font: { size: 10 }, callback: v => '$' + v } }
+                }
+              }
+            });
+          }
         }
 
         const sortedTickers = Object.values(tickerStats).sort((a, b) => b.days - a.days || b.total - a.total).slice(0, 8);
