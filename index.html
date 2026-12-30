@@ -549,7 +549,7 @@
             <div class="inline-flex items-center gap-1 h-8 px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 text-[11px]">
               <span class="text-slate-500 dark:text-slate-400">Sort</span>
               <select id="pl-sort-select" class="bg-transparent font-semibold text-slate-800 dark:text-slate-100 focus:outline-none">
-                <option value="priority_desc">A+ Priority (#1 Best)</option>
+                <option value="priority_desc">GO (+EV) Priority (#1 Best)</option>
                 <option value="rs_desc">Highest RS (1–99)</option>
                 <option value="rvol_desc">Highest RVOL</option>
                 <option value="coil_asc">Tightest Coil</option>
@@ -590,9 +590,9 @@
           </div>
           <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
             <button id="btn-pl-toggle-starred" type="button" class="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 font-semibold whitespace-nowrap transition hover:border-amber-400">☆ Watchlist (<span id="pl-starred-count">0</span>)</button>
-            <button id="btn-pl-toggle-autowl" type="button" class="h-8 px-2.5 rounded-lg border border-amber-300 dark:border-amber-700/80 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 font-semibold whitespace-nowrap transition hover:bg-amber-100 dark:hover:bg-amber-900/50">★ Auto A+ (<span id="pl-autowl-count">0</span>)</button>
-            <button id="btn-pl-prune-avoid" type="button" class="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-slate-600 dark:text-slate-300 hover:text-rose-600 font-medium whitespace-nowrap transition">Prune Avoid</button>
-            <button id="btn-pl-prune-below-b" type="button" class="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-amber-50 dark:hover:bg-amber-950/40 text-slate-600 dark:text-slate-300 hover:text-amber-700 font-medium whitespace-nowrap transition">Keep A+/B</button>
+            <button id="btn-pl-toggle-autowl" type="button" class="h-8 px-2.5 rounded-lg border border-amber-300 dark:border-amber-700/80 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 font-semibold whitespace-nowrap transition hover:bg-amber-100 dark:hover:bg-amber-900/50">★ Auto GO (<span id="pl-autowl-count">0</span>)</button>
+            <button id="btn-pl-prune-avoid" type="button" class="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-slate-600 dark:text-slate-300 hover:text-rose-600 font-medium whitespace-nowrap transition">Prune Traps</button>
+            <button id="btn-pl-prune-below-b" type="button" class="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-amber-50 dark:hover:bg-amber-950/40 text-slate-600 dark:text-slate-300 hover:text-amber-700 font-medium whitespace-nowrap transition">Keep GO/Watch</button>
             <button id="btn-pl-clear-all" type="button" class="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-slate-500 dark:text-slate-400 hover:text-rose-600 font-medium whitespace-nowrap transition">Clear</button>
           </div>
         </div>
@@ -1324,19 +1324,72 @@
         } catch (e) { /* ignore */ }
       }
 
+      function buildPersistPayload(mode = 'full') {
+        // mode: 'full' (deduped caches), 'compact' (drop peer & extra TF bars), 'core' (zero candle caches — guaranteed tiny)
+        const slimPlanner = (state.plannerItems || []).map(it => {
+          if (mode === 'core') {
+            const copy = Object.assign({}, it);
+            delete copy.candles;
+            delete copy.dailyCandles;
+            delete copy.tfBars;
+            return copy;
+          }
+          const copy = Object.assign({}, it);
+          if (mode === 'compact') {
+            delete copy.tfBars;
+            if (Array.isArray(copy.candles) && copy.candles.length > 60) copy.candles = copy.candles.slice(-60);
+            if (Array.isArray(copy.dailyCandles) && copy.dailyCandles.length > 60) copy.dailyCandles = copy.dailyCandles.slice(-60);
+          } else {
+            // Avoid duplicating active TF bars in both candles and tfBars
+            if (copy.tfBars && copy.tf && Array.isArray(copy.tfBars[copy.tf])) {
+              delete copy.candles;
+            }
+          }
+          return copy;
+        });
+
+        const slimCharts = (state.tradeCharts || []).map(tc => {
+          if (mode === 'core') {
+            const copy = Object.assign({}, tc);
+            delete copy.candles;
+            delete copy.tfCandles;
+            return copy;
+          }
+          const copy = Object.assign({}, tc);
+          if (mode === 'compact') {
+            delete copy.tfCandles;
+            if (Array.isArray(copy.candles) && copy.candles.length > 90) copy.candles = copy.candles.slice(-90);
+          } else if (copy.tfCandles && copy.timeframe && Array.isArray(copy.tfCandles[copy.timeframe])) {
+            delete copy.candles;
+          }
+          return copy;
+        });
+
+        return {
+          entries: state.entries,
+          tradeCharts: slimCharts,
+          plannerItems: slimPlanner,
+          autoWatchlist: state.autoWatchlist,
+          peerDailyCache: mode === 'full' ? (state.peerDailyCache || {}) : {},
+          regimeCache: state.regimeCache || null,
+          isSample: state.isSample
+        };
+      }
+
       function saveState() {
-        try {
-          localStorage.setItem(STORAGE_KEY, JSON.stringify({
-            entries: state.entries,
-            tradeCharts: state.tradeCharts,
-            plannerItems: state.plannerItems,
-            autoWatchlist: state.autoWatchlist,
-            peerDailyCache: state.peerDailyCache || {},
-            regimeCache: state.regimeCache || null,
-            isSample: state.isSample
-          }));
-          requestPersistentStorage();
-        } catch (e) { /* ignore storage errors */ }
+        const modes = ['full', 'compact', 'core'];
+        for (const mode of modes) {
+          try {
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(buildPersistPayload(mode)));
+            requestPersistentStorage();
+            return true;
+          } catch (e) {
+            if (mode === 'core' && typeof showToast === 'function') {
+              showToast('Browser storage full — export a JSON backup before closing.', 'error');
+            }
+          }
+        }
+        return false;
       }
 
       // Utilities
@@ -3165,14 +3218,72 @@
         if (isDailyExtended) disqualifiers.push(`DAILY_EXT: ${dailyEma20ExtPct > 0 ? '+' : ''}${dailyEma20ExtPct.toFixed(1)}% vs EMA20 (>12%)`);
         if (htf.roomR < 2.0) disqualifiers.push(`SUPPLY_BLOCK: only ${htf.roomR.toFixed(1)}R room (<2.0R)`);
 
+        // Multi-Lane +EV Setup Detection (BO = Breakout/VCP, EP = Catalyst Gap-and-Go, PB = MA Pullback, UR = Undercut & Reclaim)
+        const baseLiqOk = (isIexFeed || dVolM >= 20) && adrPct >= 3.5 && frictionPct <= 30;
+        const hardRiskTrap = (!isIexFeed && dVolM < 10) || frictionPct > 30 || htf.roomR < 1.5;
+
+        // 1) Daily gap calculation for EP detection (today open vs prior close)
+        const refD = (Array.isArray(dailyBars) && dailyBars.length >= 2) ? dailyBars : bars;
+        const lastD = refD[refD.length - 1];
+        const prevD = refD[refD.length - 2] || lastD;
+        const gapPct = (prevD && prevD.c > 0 && lastD) ? (((lastD.o - prevD.c) / prevD.c) * 100) : 0;
+
+        // 2) Rising EMA20 / SMA50 pullback check (uses Daily when available, else current TF)
+        const maSeriesSrc = (Array.isArray(dailyBars) && dailyBars.length >= 20) ? dailyBars : bars;
+        const maCloses = maSeriesSrc.map(b => b.c);
+        const calcSmaTail = (arr, p) => arr.length >= p ? arr.slice(-p).reduce((a, b) => a + b, 0) / p : null;
+        const calcEmaTail = (arr, p) => {
+          if (arr.length < p) return null;
+          const k = 2 / (p + 1);
+          let ema = arr.slice(0, p).reduce((a, b) => a + b, 0) / p;
+          for (let i = p; i < arr.length; i++) ema = arr[i] * k + ema * (1 - k);
+          return ema;
+        };
+        const dEma20 = calcEmaTail(maCloses, 20);
+        const dEma20Prev = maCloses.length >= 25 ? calcEmaTail(maCloses.slice(0, -5), 20) : dEma20;
+        const dSma50 = calcSmaTail(maCloses, 50);
+        const dSma50Prev = maCloses.length >= 55 ? calcSmaTail(maCloses.slice(0, -5), 50) : dSma50;
+        const nearEma20 = dEma20 && dEma20 > 0 && currPrice >= dEma20 * 0.98 && currPrice <= dEma20 * 1.028 && (!dEma20Prev || dEma20 >= dEma20Prev * 0.995);
+        const nearSma50 = dSma50 && dSma50 > 0 && currPrice >= dSma50 * 0.98 && currPrice <= dSma50 * 1.028 && (!dSma50Prev || dSma50 >= dSma50Prev * 0.995);
+        const maSupportHit = isLong && (nearEma20 || nearSma50) && (!dSma50 || !dEma20 || dEma20 >= dSma50 * 0.99);
+
+        // 3) Undercut & Reclaim (U&R / Spring): last 5 bars dipped below prior 20-bar low, latest close reclaimed above it
+        const priorSwingSlice = bars.slice(Math.max(0, bars.length - 25), Math.max(0, bars.length - 5));
+        const recentSpringSlice = bars.slice(-5);
+        const priorSwingLow = priorSwingSlice.length >= 5 ? Math.min(...priorSwingSlice.map(b => b.l)) : null;
+        const recentUndercutLow = recentSpringSlice.length ? Math.min(...recentSpringSlice.map(b => b.l)) : null;
+        const isUndercutReclaim = isLong && priorSwingLow !== null && recentUndercutLow !== null
+          && recentUndercutLow < priorSwingLow * 0.998
+          && currPrice > priorSwingLow
+          && clv >= 0.60;
+
+        // Qualify each +EV lane independently
+        const isGoBO = !hasGateBlock && score >= 80 && htf.mtfLevel === 'full' && htf.roomR >= 2.5 && clv >= 0.65 && baseLiqOk && !isDailyExtended && !isChasingEntry;
+        const isGoEP = isLong && !hardRiskTrap && baseLiqOk && (hasCatalyst || gapPct >= 6.0) && rvolPace >= 2.5 && clv >= 0.65 && htf.roomR >= 2.0;
+        const isGoPB = isLong && !hardRiskTrap && baseLiqOk && maSupportHit && legMovePct >= 12 && clv >= 0.58 && (atrRatio <= 0.85 || rvolPace <= 1.15) && htf.roomR >= 2.0;
+        const isGoUR = isLong && !hardRiskTrap && baseLiqOk && isUndercutReclaim && htf.roomR >= 2.0;
+
         const isHardTrap = disqualifiers.length > 0 && (clv < 0.40 || isChasingEntry || isDailyExtended || (!isIexFeed && dVolM < 10) || htf.roomR < 1.5 || frictionPct > 30);
-        let verdict, verdictCls;
-        if (isHardTrap) {
+
+        let verdict, verdictCls, setupTag = '', setupLabel = '', setupBadgeCls = '';
+        if (isGoBO) {
+          verdict = 'GO (+EV)'; setupTag = 'BO'; setupLabel = 'Breakout / VCP';
+          verdictCls = 'bg-emerald-600 text-white'; setupBadgeCls = 'bg-emerald-600 text-white';
+        } else if (isGoEP) {
+          verdict = 'GO (+EV)'; setupTag = 'EP'; setupLabel = 'Catalyst EP';
+          verdictCls = 'bg-amber-500 text-slate-950'; setupBadgeCls = 'bg-amber-500 text-slate-950';
+          reasons.unshift(`Catalyst EP: ${gapPct >= 6 ? `gap +${gapPct.toFixed(1)}%` : 'catalyst flagged'} on ${rvolPace.toFixed(1)}× pace (DAILY_EXT bypassed).`);
+        } else if (isGoPB) {
+          verdict = 'GO (+EV)'; setupTag = 'PB'; setupLabel = 'MA Pullback';
+          verdictCls = 'bg-sky-600 text-white'; setupBadgeCls = 'bg-sky-600 text-white';
+          reasons.unshift(`MA Pullback: reclaiming rising ${nearEma20 ? 'EMA20' : 'SMA50'} with CLV ${clv.toFixed(2)}.`);
+        } else if (isGoUR) {
+          verdict = 'GO (+EV)'; setupTag = 'UR'; setupLabel = 'Undercut & Reclaim';
+          verdictCls = 'bg-violet-600 text-white'; setupBadgeCls = 'bg-violet-600 text-white';
+          reasons.unshift(`U&R Spring: undercut $${priorSwingLow.toFixed(2)} and reclaimed on CLV ${clv.toFixed(2)}.`);
+        } else if (isHardTrap) {
           verdict = 'TRAP (-EV)';
           verdictCls = 'bg-rose-600 text-white';
-        } else if (score >= 80 && !hasGateBlock && htf.mtfLevel === 'full' && htf.roomR >= 2.5 && clv >= 0.65 && (isIexFeed || dVolM >= 20) && adrPct >= 3.5) {
-          verdict = 'GO (+EV)';
-          verdictCls = 'bg-emerald-600 text-white';
         } else if (score >= 60 && !isHardTrap) {
           verdict = 'WATCH';
           verdictCls = 'bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300';
@@ -3194,7 +3305,7 @@
           currPrice, vwap, vwapSeries, avwap, orbHigh, orbLow, r1, s1, rvol, priorityScore,
           boEntry, pbEntry, entry, entryLabel, stop, target2R,
           riskPerShare, shares, sharesByRisk, cashCapped, posValue, maxReward, maxLoss, rUnit, hasCatalyst, catalystLabel, aPlusMisses,
-          htf, factors, failedGates, disqualifiers, dVolM, adrPct, legMovePct, rsRaw, rsRank, levelTouches, coilRatio, atrRatio, clv, rvolPace, slipBuf, rawRiskPerShare, frictionPct, target3R, maxReward3R, priorityScore, score, verdict, verdictCls, reasons
+          htf, factors, failedGates, disqualifiers, dVolM, adrPct, legMovePct, rsRaw, rsRank, levelTouches, coilRatio, atrRatio, clv, rvolPace, slipBuf, rawRiskPerShare, frictionPct, target3R, maxReward3R, priorityScore, score, verdict, verdictCls, setupTag, setupLabel, setupBadgeCls, reasons
         };
       }
 
@@ -3692,13 +3803,13 @@
         if (!state.plannerAutoWlOpen) return;
 
         if (!list.length) {
-          panel.innerHTML = `<div class="text-xs text-slate-500 dark:text-slate-400">No A+ setups saved yet. View or refresh your tickers on <strong>15m</strong>, <strong>30m</strong>, or <strong>1D</strong>—any ticker qualifying as <strong>A+</strong> is automatically saved here.</div>`;
+          panel.innerHTML = `<div class="text-xs text-slate-500 dark:text-slate-400">No GO (+EV) setups saved yet. View or refresh your tickers on <strong>15m</strong>, <strong>30m</strong>, or <strong>1D</strong>—any ticker qualifying as <strong>GO (+EV)</strong> is automatically saved here.</div>`;
           return;
         }
         const sorted = list.slice().sort((a, b) => ((b.tfs?.length || 0) - (a.tfs?.length || 0)) || ((b.score || 0) - (a.score || 0)));
         panel.innerHTML = `
           <div class="flex items-center justify-between gap-2">
-            <div class="text-[11px] font-bold uppercase tracking-wide text-amber-800 dark:text-amber-300">Auto A+ Watchlist (15m / 30m / 1D)</div>
+            <div class="text-[11px] font-bold uppercase tracking-wide text-amber-800 dark:text-amber-300">Auto GO (+EV) Watchlist (15m / 30m / 1D)</div>
             <button type="button" id="btn-pl-autowl-clear" class="text-[10px] font-semibold text-rose-600 hover:underline">Clear List</button>
           </div>
           <div class="flex flex-wrap gap-1.5">
@@ -3715,7 +3826,7 @@
           state.autoWatchlist = [];
           saveState();
           renderAutoWatchlist();
-          showToast('Cleared Auto A+ Watchlist');
+          showToast('Cleared Auto GO Watchlist');
         });
         panel.querySelectorAll('button[data-autowl-jump]').forEach(b => b.addEventListener('click', () => {
           state.plannerSearch = b.dataset.autowlJump;
@@ -3815,7 +3926,7 @@
           if (!Array.isArray(state.autoWatchlist)) state.autoWatchlist = [];
           let wlChanged = false;
           for (const { item, ta } of analyzed) {
-            if (ta.verdict === 'A+ Setup') {
+            if (ta.verdict === 'GO (+EV)') {
               const existing = state.autoWatchlist.find(w => w.symbol === item.symbol && w.side === item.side);
               if (existing) {
                 if (!existing.tfs.includes(tf)) { existing.tfs.push(tf); wlChanged = true; }
@@ -3871,7 +3982,7 @@
           if ((spyR && spyR.trend === 'uptrend' && (!iwmR || iwmR.trend !== 'downtrend')) || (pct20 >= 60 && pct50 >= 55)) {
             regLabel = 'RISK-ON'; regCls = 'bg-emerald-600 text-white'; regBar = 'bg-emerald-500'; regTip = 'Supportive tape — press top #1–#3 setups on confirmed breaks.';
           } else if ((spyR && spyR.trend === 'downtrend') || (totalN && pct20 < 40)) {
-            regLabel = 'RISK-OFF'; regCls = 'bg-rose-600 text-white'; regBar = 'bg-rose-500'; regTip = 'Weak tape — protect capital, A+ only or stay in cash.';
+            regLabel = 'RISK-OFF'; regCls = 'bg-rose-600 text-white'; regBar = 'bg-rose-500'; regTip = 'Weak tape — protect capital, GO (+EV) only or stay in cash.';
           }
           const volTag = spyR ? spyR.volRegime.replace('_', ' ').toUpperCase() : '';
           const barPct = cnt => totalN ? ((cnt / totalN) * 100).toFixed(1) : '0';
@@ -3902,10 +4013,10 @@
                   <span class="font-semibold text-slate-500 dark:text-slate-400 tabular">${totalN} tickers</span>
                 </div>
                 <div class="h-2 w-full rounded-full overflow-hidden flex bg-slate-200 dark:bg-slate-800">
-                  ${aPlusN ? `<div class="h-full bg-emerald-500" style="width:${barPct(aPlusN)}%" title="A+: ${aPlusN}"></div>` : ''}
+                  ${aPlusN ? `<div class="h-full bg-emerald-500" style="width:${barPct(aPlusN)}%" title="GO (+EV): ${aPlusN}"></div>` : ''}
                   ${bN ? `<div class="h-full bg-blue-500" style="width:${barPct(bN)}%" title="B: ${bN}"></div>` : ''}
                   ${watchN ? `<div class="h-full bg-amber-400" style="width:${barPct(watchN)}%" title="Watch: ${watchN}"></div>` : ''}
-                  ${avoidN ? `<div class="h-full bg-rose-500" style="width:${barPct(avoidN)}%" title="Avoid: ${avoidN}"></div>` : ''}
+                  ${avoidN ? `<div class="h-full bg-rose-500" style="width:${barPct(avoidN)}%" title="TRAP (-EV): ${avoidN}"></div>` : ''}
                 </div>
                 <div class="flex flex-wrap gap-x-2.5 text-[10px] font-semibold tabular">
                   <span class="text-emerald-600 dark:text-emerald-400">GO ${aPlusN}</span>
@@ -3971,7 +4082,7 @@
                   ${topAPlusMap.has(item.id) ? `<span class="text-[9px] font-black px-1 py-0.5 rounded bg-amber-400 text-slate-950">#${topAPlusMap.get(item.id)}</span>` : ''}
                   <button type="button" data-fv-star="${escapeHtml(item.id)}" aria-label="Toggle watchlist star" class="text-sm leading-none transition ${item.starred ? 'text-amber-400 scale-110' : 'text-slate-500 hover:text-amber-300'}">${item.starred ? '★' : '☆'}</button>
                   <span class="font-bold text-white tracking-tight">${escapeHtml(item.symbol)}</span>
-                  <span class="text-[9px] font-bold px-1.5 py-0.5 rounded-full whitespace-nowrap ${ta.verdictCls}">${escapeHtml(ta.verdict.replace(' Setup', ''))}</span>
+                  <span title="${escapeHtml(ta.setupLabel || ta.verdict)}" class="text-[9px] font-bold px-1.5 py-0.5 rounded-full whitespace-nowrap ${ta.verdictCls}">${escapeHtml(ta.setupTag ? `GO · ${ta.setupTag}` : ta.verdict.replace(' Setup', ''))}</span>
                   <span class="text-[9px] font-bold px-1 py-0.5 rounded bg-slate-800 text-sky-300 whitespace-nowrap">ADR ${ta.adrPct.toFixed(1)}%</span>
                   <span class="text-[9px] font-bold px-1 py-0.5 rounded whitespace-nowrap ${ta.rsRank >= 80 ? 'bg-emerald-600/80 text-white' : ta.rsRank <= 25 ? 'bg-rose-700/80 text-white' : 'bg-slate-800 text-slate-300'}">RS ${ta.rsRank}</span>
                   ${autoTh.mapped ? `<span title="${escapeHtml(autoTh.tag)} · ${autoTh.peersUsed} peer(s) checked" class="text-[9px] font-bold px-1 py-0.5 rounded whitespace-nowrap ${thCls}">${escapeHtml(autoTh.short)} ${thIcon} ${thLead}</span>` : ''}
@@ -3987,6 +4098,7 @@
               </div>
               ${isOpen ? `
               <div class="border-t border-slate-800 bg-[#0f172a] p-2.5 space-y-2 text-[10px] text-slate-200">
+                ${ta.setupTag ? `<div class="flex items-center justify-between px-2 py-1 rounded-lg bg-slate-900 border border-slate-700/80"><span class="text-slate-400 font-semibold uppercase tracking-wide text-[9px]">Setup Type</span><span class="text-[10px] font-bold px-1.5 py-0.5 rounded ${ta.setupBadgeCls}">${escapeHtml(ta.setupTag)} — ${escapeHtml(ta.setupLabel)}</span></div>` : ''}
                 <div class="grid grid-cols-3 gap-1.5 text-center tabular">
                   <div class="rounded-lg bg-blue-950/50 border border-blue-800/50 p-1.5">
                     <div class="text-[9px] text-blue-300 font-semibold uppercase">Entry</div>
@@ -4651,7 +4763,7 @@
           insights.push(`<strong>Biggest Equity Leak:</strong> <em>${escapeHtml(worstM.tag)}</em> cost you <strong>${fmtCurrency(worstM.total)}</strong> over ${worstM.days} day(s). Eliminating this single habit immediately lifts expectancy.`);
         }
         if (payoff !== null && decided >= 3) {
-          if (payoff >= 1.5) insights.push(`<strong>Strong Asymmetry:</strong> Your average winner is <strong>${payoff.toFixed(2)}×</strong> your average loser—keep cutting losers fast and letting A+ setups run.`);
+          if (payoff >= 1.5) insights.push(`<strong>Strong Asymmetry:</strong> Your average winner is <strong>${payoff.toFixed(2)}×</strong> your average loser—keep cutting losers fast and letting GO (+EV) setups run.`);
           else if (payoff < 1.0) insights.push(`<strong>Payoff Warning:</strong> Your average loser is larger than your average winner (${payoff.toFixed(2)}:1). Tighten stops or scale out slower on winners to protect expectancy.`);
         }
         const highFreq = freqBuckets[3], lowFreq = freqBuckets[0];
@@ -6117,19 +6229,19 @@
         document.getElementById('btn-pl-prune-avoid')?.addEventListener('click', () => {
           const list = window._lastPlAnalyzed || [];
           const removeIds = new Set(list.filter(x => x.ta.verdict === 'TRAP (-EV)').map(x => x.item.id));
-          if (!removeIds.size) { showToast('No Avoid setups to prune.', 'info'); return; }
+          if (!removeIds.size) { showToast('No TRAP (-EV) setups to prune.', 'info'); return; }
           state.plannerItems = state.plannerItems.filter(x => !removeIds.has(x.id));
           saveState(); renderPlanner();
-          showToast(`Removed ${removeIds.size} Avoid ticker(s).`);
+          showToast(`Removed ${removeIds.size} TRAP (-EV) ticker(s).`);
         });
         document.getElementById('btn-pl-prune-below-b')?.addEventListener('click', () => {
           const list = window._lastPlAnalyzed || [];
           const keepIds = new Set(list.filter(x => x.ta.verdict === 'GO (+EV)' || x.ta.verdict === 'WATCH').map(x => x.item.id));
           const removed = state.plannerItems.length - keepIds.size;
-          if (removed <= 0) { showToast('All tickers are already A+ or B.', 'info'); return; }
+          if (removed <= 0) { showToast('All tickers are already GO or WATCH.', 'info'); return; }
           state.plannerItems = state.plannerItems.filter(x => keepIds.has(x.id));
           saveState(); renderPlanner();
-          showToast(`Kept ${keepIds.size} A+/B setup(s); removed ${removed}.`);
+          showToast(`Kept ${keepIds.size} GO/WATCH setup(s); removed ${removed}.`);
         });
         let clearConfirmTimer = null;
         document.getElementById('btn-pl-clear-all')?.addEventListener('click', e => {
