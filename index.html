@@ -497,9 +497,14 @@
                 <option value="1m">1m</option>
                 <option value="5m" selected>5m</option>
                 <option value="15m">15m</option>
+                <option value="30m">30m</option>
                 <option value="1D">1D</option>
               </select>
             </div>
+            <button id="btn-tc-fetch-all" type="button" class="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-sky-300 dark:border-sky-700 bg-sky-50 dark:bg-sky-950/60 hover:bg-sky-100 dark:hover:bg-sky-900/60 text-sky-700 dark:text-sky-300 text-xs font-semibold shadow-sm transition">
+              <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+              <span>Fetch Real</span>
+            </button>
             <button id="btn-add-trade-chart" class="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm transition">
               <i data-lucide="plus" class="w-3.5 h-3.5"></i>
               <span>Add Trade Chart</span>
@@ -507,9 +512,12 @@
           </div>
         </div>
 
-        <div id="tc-notice" class="rounded-xl border border-sky-200/80 dark:border-sky-900/60 bg-sky-50/70 dark:bg-sky-950/30 px-3.5 py-2 text-[11px] sm:text-xs text-sky-900 dark:text-sky-200 flex items-start gap-2">
-          <i data-lucide="info" class="w-4 h-4 mt-0.5 shrink-0 text-sky-600 dark:text-sky-400"></i>
-          <span>Because brokerage CSVs don't include intraday price bars, charts without uploaded OHLCV data render a <strong>preview candle path</strong> anchored to your exact entry &amp; exit prices (clearly labeled). Paste optional OHLCV CSV rows when adding a trade to plot real candles.</span>
+        <div id="tc-notice" class="rounded-xl border border-slate-700/80 bg-[#0d1117] px-3.5 py-2 text-[11px] sm:text-xs text-slate-300 flex items-start justify-between gap-2">
+          <div class="flex items-start gap-2">
+            <i data-lucide="info" class="w-4 h-4 mt-0.5 shrink-0 text-sky-400"></i>
+            <span>Tap <strong>Fetch Real</strong> to pull date-matched <strong>Alpaca SIP</strong> (or Twelve Data) candles with <strong>EMA 9 / 20 / 50</strong>, intraday <strong>VWAP</strong>, and exact <strong>Entry/Exit</strong> overlays for post-trade review. Unfetched trades show a <strong>PREVIEW</strong> placeholder path.</span>
+          </div>
+          <span id="tc-fetch-status" class="shrink-0 text-[10px] font-semibold text-emerald-400 tabular"></span>
         </div>
 
         <div id="trade-charts-grid" class="grid grid-cols-1 lg:grid-cols-2 gap-4"></div>
@@ -1750,34 +1758,250 @@
         return { bars, entryIdx, exitIdx };
       }
 
+      function tcCalcEma(values, period) {
+        if (!values || !values.length) return [];
+        const k = 2 / (period + 1);
+        const out = new Array(values.length).fill(null);
+        let sum = 0;
+        let seeded = false;
+        for (let i = 0; i < values.length; i++) {
+          const v = values[i];
+          if (!seeded) {
+            sum += v;
+            if (i === period - 1) {
+              out[i] = sum / period;
+              seeded = true;
+            }
+          } else {
+            out[i] = v * k + out[i - 1] * (1 - k);
+          }
+        }
+        return out;
+      }
+
+      function tcBarEtParts(isoStr) {
+        if (!isoStr) return null;
+        try {
+          const dt = new Date(isoStr);
+          if (isNaN(dt.getTime())) return null;
+          const parts = new Intl.DateTimeFormat('en-US', {
+            timeZone: 'America/New_York',
+            year: 'numeric', month: '2-digit', day: '2-digit',
+            hour: '2-digit', minute: '2-digit', hour12: false
+          }).formatToParts(dt);
+          const get = t => (parts.find(p => p.type === t) || {}).value || '';
+          const h = Number(get('hour') === '24' ? '0' : get('hour'));
+          const m = Number(get('minute'));
+          return { date: `${get('year')}-${get('month')}-${get('day')}`, mins: h * 60 + m };
+        } catch (e) {
+          return null;
+        }
+      }
+
+      function tcParseClockMins(timeStr) {
+        if (!timeStr || typeof timeStr !== 'string') return null;
+        const m = timeStr.trim().match(/^(\d{1,2}):(\d{2})$/);
+        if (!m) return null;
+        const hh = Number(m[1]), mm = Number(m[2]);
+        if (isNaN(hh) || isNaN(mm)) return null;
+        return hh * 60 + mm;
+      }
+
+      function findBarIndexForTrade(bars, tradeDate, timeStr, targetPrice, fallbackFrac, isDaily) {
+        if (!bars || !bars.length) return 0;
+        const tDate = (tradeDate || '').slice(0, 10);
+        const dayMatches = [];
+        for (let i = 0; i < bars.length; i++) {
+          const b = bars[i];
+          const dt = b.datetime || '';
+          const et = dt.includes('T') || dt.includes('Z') ? tcBarEtParts(dt) : null;
+          const bDate = et ? et.date : dt.slice(0, 10);
+          if (tDate && bDate === tDate) dayMatches.push({ i, mins: et ? et.mins : tcParseClockMins(b.time) });
+        }
+
+        if (isDaily) {
+          if (dayMatches.length) return dayMatches[dayMatches.length - 1].i;
+          return Math.max(0, Math.min(bars.length - 1, Math.floor(bars.length * fallbackFrac)));
+        }
+
+        const pool = dayMatches.length ? dayMatches : bars.map((b, i) => ({ i, mins: tcParseClockMins(b.time) }));
+        const targetMins = tcParseClockMins(timeStr);
+        const isDefaultPlaceholderTime = (targetMins === 720 || targetMins === null);
+
+        if (!isDefaultPlaceholderTime && pool.some(p => p.mins !== null)) {
+          let best = pool[0].i, bestDiff = Infinity;
+          pool.forEach(p => {
+            if (p.mins === null) return;
+            const d = Math.abs(p.mins - targetMins);
+            if (d < bestDiff) { bestDiff = d; best = p.i; }
+          });
+          if (bestDiff <= 45) return best;
+        }
+
+        // Price-proximity fallback inside trade date (handles placeholder 12:00 timestamps cleanly)
+        if (targetPrice > 0) {
+          let best = pool[0].i, bestDist = Infinity;
+          pool.forEach(p => {
+            const b = bars[p.i];
+            const dist = (targetPrice >= b.l && targetPrice <= b.h)
+              ? 0
+              : Math.min(Math.abs(targetPrice - b.h), Math.abs(targetPrice - b.l));
+            if (dist < bestDist) { bestDist = dist; best = p.i; }
+          });
+          return best;
+        }
+        return pool[Math.floor(pool.length * fallbackFrac)].i;
+      }
+
+      function computeTradeChartMetrics(tc, bars, entryIdx, exitIdx, isDaily) {
+        if (!bars || !bars.length) return null;
+        const closes = bars.map(b => b.c);
+        const ema20Arr = tcCalcEma(closes, 20);
+        const eIdx = Math.max(0, Math.min(bars.length - 1, entryIdx));
+        const xIdx = Math.max(0, Math.min(bars.length - 1, exitIdx));
+        const eb = bars[eIdx];
+        const avgVol = bars.reduce((a, b) => a + (b.v || 0), 0) / Math.max(1, bars.length);
+        const rvolEntry = avgVol > 0 ? (eb.v || 0) / avgVol : 1;
+        const clvEntry = eb.h > eb.l ? ((tc.side === 'SHORT' ? (eb.h - eb.c) : (eb.c - eb.l)) / (eb.h - eb.l)) : 0.5;
+        const ema20Val = ema20Arr[eIdx];
+        const vsEma20Pct = ema20Val && ema20Val > 0 ? ((tc.entryPrice - ema20Val) / ema20Val) * 100 : null;
+        let vwapEntry = null;
+        if (!isDaily) {
+          let pv = 0, vv = 0;
+          const eDate = eb.datetime ? (eb.datetime.includes('T') ? (tcBarEtParts(eb.datetime) || {}).date : eb.datetime.slice(0, 10)) : '';
+          for (let i = 0; i <= eIdx; i++) {
+            const b = bars[i];
+            const bDate = b.datetime ? (b.datetime.includes('T') ? (tcBarEtParts(b.datetime) || {}).date : b.datetime.slice(0, 10)) : '';
+            if (eDate && bDate !== eDate) continue;
+            const typ = (b.h + b.l + b.c) / 3;
+            pv += typ * (b.v || 0);
+            vv += (b.v || 0);
+          }
+          if (vv > 0) vwapEntry = pv / vv;
+        }
+        const vsVwapPct = vwapEntry && vwapEntry > 0 ? ((tc.entryPrice - vwapEntry) / vwapEntry) * 100 : null;
+        return { rvolEntry, clvEntry, vsEma20Pct, vsVwapPct };
+      }
+
+      async function fetchAlpacaBarsForDate(symbol, tf, tradeDate, limit = 85) {
+        const alpacaTf = mapTfToAlpaca(tf);
+        const isDaily = alpacaTf === '1Day';
+        const anchorMs = tradeDate ? Date.parse(`${tradeDate}T21:00:00Z`) : Date.now();
+        const safeAnchor = isNaN(anchorMs) ? Date.now() : anchorMs;
+        const nowCap = Date.now() - 16 * 60000;
+        const startMs = isDaily ? (safeAnchor - 150 * 86400000) : (safeAnchor - 6 * 86400000);
+        const endMs = Math.min(nowCap, isDaily ? (safeAnchor + 14 * 86400000) : (safeAnchor + 4 * 3600000));
+        const startIso = new Date(startMs).toISOString();
+        const endIso = new Date(Math.max(startMs + 3600000, endMs)).toISOString();
+        const fetchLimit = isDaily ? 110 : Math.max(limit * 3, 220);
+
+        let usedFeed = 'sip';
+        let data;
+        try {
+          const qSip = `/v2/stocks/${encodeURIComponent(symbol)}/bars?timeframe=${encodeURIComponent(alpacaTf)}&start=${encodeURIComponent(startIso)}&end=${encodeURIComponent(endIso)}&limit=${fetchLimit}&feed=sip&sort=desc`;
+          data = await alpacaFetchJson(qSip);
+        } catch (sipErr) {
+          usedFeed = 'iex';
+          const qIex = `/v2/stocks/${encodeURIComponent(symbol)}/bars?timeframe=${encodeURIComponent(alpacaTf)}&start=${encodeURIComponent(startIso)}&end=${encodeURIComponent(endIso)}&limit=${fetchLimit}&feed=iex&sort=desc`;
+          data = await alpacaFetchJson(qIex);
+        }
+
+        const raw = Array.isArray(data.bars) ? data.bars : [];
+        const filtered = isDaily ? raw : raw.filter(b => isRegularMarketHourET(b.t));
+        const picked = (filtered.length >= 5 ? filtered : raw).slice(0, limit).reverse();
+        if (picked.length < 3) {
+          throw new Error(`No ${tf} bars for ${symbol} around ${tradeDate || 'latest'} (${usedFeed}).`);
+        }
+        const bars = picked.map(b => ({
+          time: formatBarTimeET(b.t, isDaily),
+          datetime: b.t,
+          o: Number(b.o) || 0,
+          h: Number(b.h) || 0,
+          l: Number(b.l) || 0,
+          c: Number(b.c) || 0,
+          v: Number(b.v) || 0
+        }));
+        bars._feed = usedFeed;
+        return bars;
+      }
+
+      async function fetchTdBarsForDate(symbol, tf, tradeDate, outputsize = 90) {
+        const key = getTdKey();
+        if (!key) throw new Error('No Twelve Data API key configured.');
+        const interval = mapTfToTdInterval(tf);
+        const endDateParam = tradeDate ? `&end_date=${encodeURIComponent(tradeDate + (interval === '1day' ? '' : ' 20:00:00'))}` : '';
+        const url = `https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(symbol)}&interval=${encodeURIComponent(interval)}&outputsize=${outputsize}${endDateParam}&apikey=${encodeURIComponent(key)}`;
+        const resp = await fetch(url);
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} from Twelve Data.`);
+        const data = await resp.json();
+        if (data.status === 'error' || !Array.isArray(data.values)) {
+          throw new Error(data.message || `No data returned for ${symbol}.`);
+        }
+        const bars = data.values.slice().reverse().map(v => ({
+          time: interval === '1day' ? String(v.datetime).slice(5, 10) : String(v.datetime).slice(11, 16),
+          datetime: v.datetime,
+          o: parseFloat(v.open) || 0,
+          h: parseFloat(v.high) || 0,
+          l: parseFloat(v.low) || 0,
+          c: parseFloat(v.close) || 0,
+          v: parseFloat(v.volume) || 0
+        }));
+        bars._feed = 'td';
+        return bars;
+      }
+
       function drawTradeChartCanvas(canvas, tc, bars, entryIdx, exitIdx, hoverIdx = null, tf = '5m') {
         const dpr = window.devicePixelRatio || 1;
         const cssW = canvas.clientWidth || 520;
-        const cssH = canvas.clientHeight || 290;
+        const cssH = canvas.clientHeight || 300;
         canvas.width = Math.round(cssW * dpr);
         canvas.height = Math.round(cssH * dpr);
         const ctx = canvas.getContext('2d');
         ctx.scale(dpr, dpr);
 
-        const isDark = document.documentElement.classList.contains('dark');
-        const bg = isDark ? '#0f172a' : '#ffffff';
-        const fg = isDark ? '#e2e8f0' : '#0f172a';
-        const muted = isDark ? '#94a3b8' : '#475569';
-        const grid = isDark ? 'rgba(148,163,184,0.18)' : 'rgba(100,116,139,0.28)';
-        const border = isDark ? 'rgba(148,163,184,0.35)' : 'rgba(15,23,42,0.55)';
+        // Always render dark Finviz-style technical canvas
+        const bg = '#0d1117';
+        const fg = '#e6edf3';
+        const muted = '#8b949e';
+        const grid = 'rgba(148,163,184,0.14)';
+        const border = 'rgba(148,163,184,0.28)';
+        const isDaily = tf === '1D' || tf === '1d';
 
         ctx.fillStyle = bg;
         ctx.fillRect(0, 0, cssW, cssH);
 
-        const pad = { top: 44, right: 48, bottom: 26, left: 42 };
+        const pad = { top: 48, right: 54, bottom: 24, left: 10 };
         const plotW = Math.max(80, cssW - pad.left - pad.right);
-        const plotH = Math.max(80, cssH - pad.top - pad.bottom);
+        const plotH = Math.max(90, cssH - pad.top - pad.bottom);
+
+        const closes = bars.map(b => b.c);
+        const ema9 = tcCalcEma(closes, 9);
+        const ema20 = tcCalcEma(closes, 20);
+        const ema50 = bars.length >= 50 ? tcCalcEma(closes, 50) : [];
+
+        // Intraday session VWAP
+        const vwap = new Array(bars.length).fill(null);
+        if (!isDaily) {
+          let pv = 0, vv = 0, prevDay = '';
+          for (let i = 0; i < bars.length; i++) {
+            const b = bars[i];
+            const dt = b.datetime || '';
+            const day = dt.includes('T') ? ((tcBarEtParts(dt) || {}).date || '') : dt.slice(0, 10);
+            if (day && day !== prevDay) { pv = 0; vv = 0; prevDay = day; }
+            pv += ((b.h + b.l + b.c) / 3) * (b.v || 0);
+            vv += (b.v || 0);
+            if (vv > 0) vwap[i] = pv / vv;
+          }
+        }
 
         let minP = Infinity, maxP = -Infinity, maxV = 0;
-        bars.forEach(b => {
+        bars.forEach((b, i) => {
           minP = Math.min(minP, b.l);
           maxP = Math.max(maxP, b.h);
-          maxV = Math.max(maxV, b.v);
+          if (ema9[i] !== null) { minP = Math.min(minP, ema9[i]); maxP = Math.max(maxP, ema9[i]); }
+          if (ema20[i] !== null) { minP = Math.min(minP, ema20[i]); maxP = Math.max(maxP, ema20[i]); }
+          if (ema50[i] !== null) { minP = Math.min(minP, ema50[i]); maxP = Math.max(maxP, ema50[i]); }
+          maxV = Math.max(maxV, b.v || 0);
         });
         minP = Math.min(minP, tc.entryPrice, tc.exitPrice);
         maxP = Math.max(maxP, tc.entryPrice, tc.exitPrice);
@@ -1786,76 +2010,89 @@
         maxP += pSpan * 0.08;
 
         const yPrice = p => pad.top + ((maxP - p) / (maxP - minP)) * plotH;
-        const yVol = v => pad.top + plotH - (maxV > 0 ? (v / (maxV * 1.65)) * plotH : 0);
+        const volZoneH = plotH * 0.24;
+        const yVol = v => pad.top + plotH - (maxV > 0 ? (v / maxV) * volZoneH : 0);
         const stepX = plotW / bars.length;
         const xBar = i => pad.left + stepX * i + stepX / 2;
+        const dec = maxP < 2 ? 3 : 2;
 
         // Format date label
         const [yy, mm, dd] = (tc.date || TODAY_STR).split('-').map(Number);
-        const mNames = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
-        const prettyDate = `${dd} ${mNames[(mm || 1) - 1]}, ${yy}`;
+        const mNames = ['Jan','Feb','Mar','Mar','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+        mNames[3] = 'Apr';
+        const prettyDate = `${dd} ${mNames[(mm || 1) - 1]} ${yy}`;
 
-        // Active bar for OHLC header
-        const activeBar = hoverIdx !== null && bars[hoverIdx] ? bars[hoverIdx] : bars[Math.min(bars.length - 1, exitIdx)];
-        const dec = maxP < 20 ? 2 : 2;
-
-        // Header line 1: Symbol + Date + TF
-        ctx.font = '700 11px Inter, system-ui, sans-serif';
+        // Header Line 1: Symbol + Date + TF (left) | Clean Pill Badge (right — never overlaps)
+        ctx.font = '800 12px Inter, system-ui, sans-serif';
         ctx.fillStyle = fg;
         ctx.textAlign = 'left';
-        ctx.fillText(tc.symbol, pad.left, 14);
+        ctx.fillText(tc.symbol, pad.left, 15);
         const symW = ctx.measureText(tc.symbol).width;
-        ctx.font = '400 10.5px Inter, system-ui, sans-serif';
+        ctx.font = '500 10px Inter, system-ui, sans-serif';
         ctx.fillStyle = muted;
-        ctx.fillText(`${prettyDate} ( ${tf} chart )`, pad.left + symW + 10, 14);
+        ctx.fillText(`· ${prettyDate} (${tf})`, pad.left + symW + 6, 15);
 
-        // Header line 2: OHLC + Vol
-        ctx.font = '500 10px Inter, system-ui, sans-serif';
-        ctx.fillStyle = fg;
-        const ohlcTxt = `O: ${activeBar.o.toFixed(dec)}  H: ${activeBar.h.toFixed(dec)}  L: ${activeBar.l.toFixed(dec)}  C: ${activeBar.c.toFixed(dec)}  Vol: ${formatVol(activeBar.v)}`;
-        ctx.fillText(ohlcTxt, pad.left, 27);
+        const isLive = tc.source === 'ohlc';
+        const badgeTxt = isLive ? (tc.feed === 'sip' ? 'LIVE SIP' : (tc.feed === 'iex' ? 'LIVE IEX' : 'LIVE')) : 'PREVIEW';
+        const badgeColor = isLive ? (tc.feed === 'sip' ? '#10b981' : '#38bdf8') : '#f59e0b';
+        const badgeBg = isLive ? (tc.feed === 'sip' ? 'rgba(16,185,129,0.18)' : 'rgba(56,189,248,0.18)') : 'rgba(245,158,11,0.18)';
+        ctx.font = '700 8.5px Inter, system-ui, sans-serif';
+        const bw = ctx.measureText(badgeTxt).width + 10;
+        const bx = cssW - 10 - bw;
+        ctx.fillStyle = badgeBg;
+        ctx.fillRect(bx, 5, bw, 14);
+        ctx.strokeStyle = badgeColor;
+        ctx.lineWidth = 0.8;
+        ctx.strokeRect(bx, 5, bw, 14);
+        ctx.fillStyle = badgeColor;
+        ctx.textAlign = 'center';
+        ctx.fillText(badgeTxt, bx + bw / 2, 14.8);
 
-        // Legend triangles (Buy / Sell)
-        ctx.font = '500 10px Inter, system-ui, sans-serif';
+        // Header Line 2: OHLCV readout
+        const activeBar = hoverIdx !== null && bars[hoverIdx] ? bars[hoverIdx] : bars[Math.min(bars.length - 1, exitIdx)];
+        ctx.font = '500 9.5px Inter, system-ui, sans-serif';
+        ctx.fillStyle = '#cbd5e1';
+        ctx.textAlign = 'left';
+        ctx.fillText(`O ${activeBar.o.toFixed(dec)}  H ${activeBar.h.toFixed(dec)}  L ${activeBar.l.toFixed(dec)}  C ${activeBar.c.toFixed(dec)}  V ${formatVol(activeBar.v)}`, pad.left, 29);
+
+        // Header Line 3: Compact Legend (Buy / Sell / MAs / VWAP)
+        let lx = pad.left;
+        const ly = 42;
+        ctx.font = '600 8.5px Inter, system-ui, sans-serif';
+        const drawLegDot = (color, label) => {
+          ctx.fillStyle = color;
+          ctx.fillRect(lx, ly - 5, 7, 2.5);
+          lx += 10;
+          ctx.fillStyle = muted;
+          ctx.fillText(label, lx, ly - 1);
+          lx += ctx.measureText(label).width + 9;
+        };
+        drawLegDot('#38bdf8', 'E9');
+        drawLegDot('#f59e0b', 'E20');
+        if (ema50.length) drawLegDot('#a855f7', 'E50');
+        if (!isDaily) drawLegDot('#818cf8', 'VWAP');
         ctx.fillStyle = '#22c55e';
-        ctx.beginPath(); ctx.moveTo(pad.left + 8, 34); ctx.lineTo(pad.left + 13, 41); ctx.lineTo(pad.left + 3, 41); ctx.closePath(); ctx.fill();
-        ctx.strokeStyle = isDark ? '#e2e8f0' : '#0f172a'; ctx.lineWidth = 0.8; ctx.stroke();
-        ctx.fillStyle = muted;
-        ctx.fillText('Buy', pad.left + 17, 41);
-
+        ctx.fillText('▲ Buy', lx, ly - 1);
+        lx += ctx.measureText('▲ Buy').width + 8;
         ctx.fillStyle = '#ef4444';
-        ctx.beginPath(); ctx.moveTo(pad.left + 58, 41); ctx.lineTo(pad.left + 63, 34); ctx.lineTo(pad.left + 53, 34); ctx.closePath(); ctx.fill();
-        ctx.stroke();
-        ctx.fillStyle = muted;
-        ctx.fillText('Sell', pad.left + 67, 41);
+        ctx.fillText('▼ Sell', lx, ly - 1);
 
-        // Preview badge on top-right
-        if (tc.source !== 'ohlc') {
-          ctx.font = '500 9.5px Inter, system-ui, sans-serif';
-          ctx.fillStyle = isDark ? '#fbbf24' : '#b45309';
-          ctx.textAlign = 'right';
-          ctx.fillText('Preview candles', pad.left + plotW, 14);
-        }
-
-        // Dotted gridlines & Y price axis (right)
+        // Gridlines & right price axis
         ctx.save();
         ctx.strokeStyle = grid;
         ctx.lineWidth = 1;
-        ctx.setLineDash([2, 2]);
-        const priceTicks = 5;
-        ctx.font = '500 9.5px Inter, system-ui, sans-serif';
+        ctx.setLineDash([2, 3]);
+        ctx.font = '500 9px Inter, system-ui, sans-serif';
         ctx.fillStyle = muted;
         ctx.textAlign = 'left';
-        for (let t = 0; t <= priceTicks; t++) {
-          const val = minP + (pSpan * 1.16) * (t / priceTicks);
+        for (let t = 0; t <= 4; t++) {
+          const val = minP + (maxP - minP) * (t / 4);
           const y = yPrice(val);
-          if (y < pad.top || y > pad.top + plotH) continue;
+          if (y < pad.top + 4 || y > pad.top + plotH - 4) continue;
           ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(pad.left + plotW, y); ctx.stroke();
           ctx.fillText(val.toFixed(dec), pad.left + plotW + 5, y + 3);
         }
-
-        // Vertical time gridlines & X labels
-        const xStep = Math.max(1, Math.floor(bars.length / 7));
+        const xStep = Math.max(1, Math.floor(bars.length / 6));
         ctx.textAlign = 'center';
         for (let i = 0; i < bars.length; i += xStep) {
           const x = xBar(i);
@@ -1864,24 +2101,23 @@
         }
         ctx.restore();
 
-        // Volume axis (left)
-        ctx.font = '500 9px Inter, system-ui, sans-serif';
-        ctx.fillStyle = muted;
-        ctx.textAlign = 'right';
-        [0.25, 0.5, 0.75, 1].forEach(f => {
-          const v = maxV * f;
-          const y = yVol(v);
-          if (y >= pad.top + 8 && y <= pad.top + plotH - 4) {
-            ctx.fillText(formatVol(v), pad.left - 5, y + 3);
-          }
-        });
+        // Shaded P&L zone between Entry and Exit bars
+        const pnlWin = tc.side === 'SHORT' ? (tc.entryPrice >= tc.exitPrice) : (tc.exitPrice >= tc.entryPrice);
+        const sE = Math.max(0, Math.min(bars.length - 1, entryIdx));
+        const sX = Math.max(0, Math.min(bars.length - 1, exitIdx));
+        const x1 = xBar(Math.min(sE, sX)), x2 = xBar(Math.max(sE, sX));
+        const yEnt = yPrice(tc.entryPrice), yExt = yPrice(tc.exitPrice);
+        ctx.save();
+        ctx.fillStyle = pnlWin ? 'rgba(16,185,129,0.12)' : 'rgba(244,63,94,0.13)';
+        ctx.fillRect(x1, Math.min(yEnt, yExt), Math.max(6, x2 - x1), Math.max(2, Math.abs(yExt - yEnt)));
+        ctx.restore();
 
-        // Volume bars (semi-transparent)
-        const barW = Math.max(2, stepX * 0.68);
+        // Lower Volume histogram
+        const barW = Math.max(2, Math.min(9, stepX * 0.66));
         bars.forEach((b, i) => {
           const isUp = b.c >= b.o;
-          const y = yVol(b.v);
-          ctx.fillStyle = isUp ? 'rgba(34,197,94,0.28)' : 'rgba(239,68,68,0.28)';
+          const y = yVol(b.v || 0);
+          ctx.fillStyle = isUp ? 'rgba(34,197,94,0.34)' : 'rgba(239,68,68,0.34)';
           ctx.fillRect(xBar(i) - barW / 2, y, barW, (pad.top + plotH) - y);
         });
 
@@ -1889,55 +2125,94 @@
         bars.forEach((b, i) => {
           const x = xBar(i);
           const isUp = b.c >= b.o;
-          const yO = yPrice(b.o), yC = yPrice(b.c), yH = yPrice(b.h), yL = yPrice(b.l);
-          ctx.strokeStyle = isDark ? '#cbd5e1' : '#0f172a';
+          const col = isUp ? '#22c55e' : '#ef4444';
+          ctx.strokeStyle = col;
           ctx.lineWidth = 1;
-          ctx.beginPath(); ctx.moveTo(x, yH); ctx.lineTo(x, yL); ctx.stroke();
-
-          const top = Math.min(yO, yC);
-          const h = Math.max(1.5, Math.abs(yC - yO));
-          ctx.fillStyle = isUp ? '#22c55e' : '#ef4444';
-          ctx.fillRect(x - barW / 2, top, barW, h);
-          ctx.strokeRect(x - barW / 2, top, barW, h);
+          ctx.beginPath(); ctx.moveTo(x, yPrice(b.h)); ctx.lineTo(x, yPrice(b.l)); ctx.stroke();
+          const yO = yPrice(b.o), yC = yPrice(b.c);
+          ctx.fillStyle = col;
+          ctx.fillRect(x - barW / 2, Math.min(yO, yC), barW, Math.max(1.5, Math.abs(yC - yO)));
         });
+
+        // MA & VWAP curves
+        const drawLine = (arr, color, width, dash = []) => {
+          ctx.save();
+          ctx.strokeStyle = color;
+          ctx.lineWidth = width;
+          ctx.setLineDash(dash);
+          ctx.beginPath();
+          let started = false;
+          for (let i = 0; i < arr.length; i++) {
+            const v = arr[i];
+            if (v === null || v === undefined || !isFinite(v)) continue;
+            const x = xBar(i), y = yPrice(v);
+            if (!started) { ctx.moveTo(x, y); started = true; }
+            else ctx.lineTo(x, y);
+          }
+          ctx.stroke();
+          ctx.restore();
+        };
+        if (!isDaily) drawLine(vwap, '#818cf8', 1.1, [3, 3]);
+        if (ema50.length) drawLine(ema50, '#a855f7', 1.25);
+        drawLine(ema20, '#f59e0b', 1.25);
+        drawLine(ema9, '#38bdf8', 1.15);
+
+        // Horizontal Entry & Exit reference lines + right-axis price tags
+        const drawLevel = (price, color, lbl) => {
+          const y = yPrice(price);
+          ctx.save();
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 1;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(pad.left + plotW, y); ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = color;
+          ctx.fillRect(pad.left + plotW + 1, y - 6.5, pad.right - 3, 13);
+          ctx.fillStyle = '#0d1117';
+          ctx.font = '700 8px Inter, system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(price.toFixed(dec), pad.left + plotW + (pad.right - 2) / 2, y + 2.8);
+          ctx.fillStyle = color;
+          ctx.font = '700 7.5px Inter, system-ui, sans-serif';
+          ctx.textAlign = 'left';
+          ctx.fillText(lbl, pad.left + 3, y - 3);
+          ctx.restore();
+        };
+        drawLevel(tc.entryPrice, tc.side === 'SHORT' ? '#f43f5e' : '#10b981', 'ENT');
+        drawLevel(tc.exitPrice, '#38bdf8', 'EXT');
 
         // Plot border box
         ctx.strokeStyle = border;
         ctx.lineWidth = 1;
         ctx.strokeRect(pad.left, pad.top, plotW, plotH);
 
-        // Buy & Sell execution triangle markers
+        // Buy / Sell Execution Triangles
         const drawMarker = (idx, price, isBuy) => {
-          const safeIdx = Math.max(0, Math.min(bars.length - 1, idx));
-          const x = xBar(safeIdx);
+          const x = xBar(Math.max(0, Math.min(bars.length - 1, idx)));
           const y = yPrice(price);
           ctx.save();
           ctx.fillStyle = isBuy ? '#22c55e' : '#ef4444';
-          ctx.strokeStyle = isDark ? '#f8fafc' : '#0f172a';
-          ctx.lineWidth = 1.1;
+          ctx.strokeStyle = '#f8fafc';
+          ctx.lineWidth = 1.2;
           ctx.beginPath();
-          if (isBuy) {
-            ctx.moveTo(x, y - 6); ctx.lineTo(x + 6, y + 5); ctx.lineTo(x - 6, y + 5);
-          } else {
-            ctx.moveTo(x, y + 6); ctx.lineTo(x + 6, y - 5); ctx.lineTo(x - 6, y - 5);
-          }
+          if (isBuy) { ctx.moveTo(x, y - 7); ctx.lineTo(x + 6.5, y + 5.5); ctx.lineTo(x - 6.5, y + 5.5); }
+          else { ctx.moveTo(x, y + 7); ctx.lineTo(x + 6.5, y - 5.5); ctx.lineTo(x - 6.5, y - 5.5); }
           ctx.closePath(); ctx.fill(); ctx.stroke();
           ctx.restore();
         };
-
         if (tc.side === 'SHORT') {
-          drawMarker(entryIdx, tc.entryPrice, false);
-          drawMarker(exitIdx, tc.exitPrice, true);
+          drawMarker(sE, tc.entryPrice, false);
+          drawMarker(sX, tc.exitPrice, true);
         } else {
-          drawMarker(entryIdx, tc.entryPrice, true);
-          drawMarker(exitIdx, tc.exitPrice, false);
+          drawMarker(sE, tc.entryPrice, true);
+          drawMarker(sX, tc.exitPrice, false);
         }
 
         // Hover crosshair
         if (hoverIdx !== null && bars[hoverIdx]) {
           const hx = xBar(hoverIdx);
           ctx.save();
-          ctx.strokeStyle = isDark ? 'rgba(226,232,240,0.4)' : 'rgba(15,23,42,0.35)';
+          ctx.strokeStyle = 'rgba(226,232,240,0.45)';
           ctx.lineWidth = 1;
           ctx.setLineDash([3, 3]);
           ctx.beginPath(); ctx.moveTo(hx, pad.top); ctx.lineTo(hx, pad.top + plotH); ctx.stroke();
@@ -3771,6 +4046,24 @@
         if (window.lucide) lucide.createIcons();
       }
 
+      async function fetchRealCandlesForTrade(tc, tf) {
+        const useAlpaca = state.apiProvider === 'alpaca' && hasAlpacaKeys();
+        if (!useAlpaca && !getTdKey()) {
+          throw new Error('NO_API_KEY');
+        }
+        const bars = useAlpaca
+          ? await fetchAlpacaBarsForDate(tc.symbol, tf, tc.date, tf === '1D' ? 90 : 85)
+          : await fetchTdBarsForDate(tc.symbol, tf, tc.date, tf === '1D' ? 90 : 85);
+        if (!bars || bars.length < 3) throw new Error(`No ${tf} candles returned for ${tc.symbol}.`);
+        tc.tfCandles = tc.tfCandles || {};
+        tc.tfCandles[tf] = bars;
+        tc.candles = bars;
+        tc.timeframe = tf;
+        tc.source = 'ohlc';
+        tc.feed = bars._feed || (useAlpaca ? 'sip' : 'td');
+        return bars;
+      }
+
       function renderTradeCharts() {
         const grid = document.getElementById('trade-charts-grid');
         if (!grid) return;
@@ -3791,41 +4084,74 @@
         }
 
         const tf = state.tcTimeframe;
+        const isDaily = tf === '1D' || tf === '1d';
+        const chartMap = new Map();
+
+        items.forEach(tc => {
+          const cached = tc.tfCandles && tc.tfCandles[tf] && tc.tfCandles[tf].length >= 3
+            ? tc.tfCandles[tf]
+            : (tc.candles && tc.candles.length >= 3 && tc.timeframe === tf ? tc.candles : null);
+          if (cached) {
+            const entryIdx = findBarIndexForTrade(cached, tc.date, tc.entryTime, tc.entryPrice, 0.35, isDaily);
+            const exitIdx = Math.max(entryIdx, findBarIndexForTrade(cached, tc.date, tc.exitTime, tc.exitPrice, 0.72, isDaily));
+            chartMap.set(tc.id, { bars: cached, entryIdx, exitIdx, isLive: true });
+          } else {
+            const prev = generatePreviewCandles(tc, tf);
+            chartMap.set(tc.id, { bars: prev.bars, entryIdx: prev.entryIdx, exitIdx: prev.exitIdx, isLive: false });
+          }
+        });
+
         grid.innerHTML = items.map(tc => {
           const pnl = tc.side === 'SHORT'
             ? (tc.entryPrice - tc.exitPrice) * tc.qty
             : (tc.exitPrice - tc.entryPrice) * tc.qty;
-          const pnlCls = pnl >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400';
+          const retPct = tc.entryPrice > 0
+            ? ((tc.side === 'SHORT' ? tc.entryPrice - tc.exitPrice : tc.exitPrice - tc.entryPrice) / tc.entryPrice) * 100
+            : 0;
+          const pnlCls = pnl >= 0 ? 'text-emerald-400' : 'text-rose-400';
+          const cd = chartMap.get(tc.id);
+          const m = computeTradeChartMetrics(tc, cd.bars, cd.entryIdx, cd.exitIdx, isDaily);
+          const rvolStr = m ? `${m.rvolEntry.toFixed(1)}×` : '—';
+          const clvStr = m ? m.clvEntry.toFixed(2) : '—';
+          const emaStr = (m && m.vsEma20Pct !== null) ? `${m.vsEma20Pct >= 0 ? '+' : ''}${m.vsEma20Pct.toFixed(1)}%` : '—';
+          const vwapStr = (m && m.vsVwapPct !== null) ? `${m.vsVwapPct >= 0 ? '+' : ''}${m.vsVwapPct.toFixed(1)}%` : null;
+
           return `
-            <div class="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3.5 shadow-sm flex flex-col gap-2">
+            <div class="rounded-2xl border border-slate-800 bg-[#0b1017] p-3.5 shadow-sm flex flex-col gap-2">
               <div class="flex items-center justify-between gap-2">
                 <div class="flex items-center gap-2 flex-wrap">
-                  <span class="text-base font-bold text-slate-900 dark:text-white tracking-tight">${escapeHtml(tc.symbol)}</span>
-                  <span class="text-xs font-medium text-slate-500 dark:text-slate-400 uppercase">${escapeHtml(tc.side)}</span>
-                  <span class="text-xs font-medium text-slate-500 dark:text-slate-400 tabular">${escapeHtml(tc.exitTime || tc.date)}</span>
+                  <span class="text-base font-bold text-white tracking-tight">${escapeHtml(tc.symbol)}</span>
+                  <span class="text-[11px] font-semibold text-slate-400 uppercase">${escapeHtml(tc.side)}</span>
+                  <span class="text-[11px] font-medium text-slate-500 tabular">${escapeHtml(tc.exitTime || tc.date)}</span>
                   <span class="text-sm font-bold tabular ${pnlCls}">${fmtCurrency(pnl)}</span>
-                  ${tc.entryPrice > 0 ? `<span class="text-[10px] font-semibold px-1.5 py-0.5 rounded-md tabular ${pnl >= 0 ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300' : 'bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'}">${fmtPct(((tc.side === 'SHORT' ? tc.entryPrice - tc.exitPrice : tc.exitPrice - tc.entryPrice) / tc.entryPrice) * 100)}</span>` : ''}
+                  ${tc.entryPrice > 0 ? `<span class="text-[10px] font-semibold px-1.5 py-0.5 rounded-md tabular ${pnl >= 0 ? 'bg-emerald-950/80 text-emerald-300 border border-emerald-800/60' : 'bg-rose-950/80 text-rose-300 border border-rose-800/60'}">${fmtPct(retPct)}</span>` : ''}
                 </div>
                 <div class="flex items-center gap-1 shrink-0">
-                  <button type="button" data-fetch-tc="${escapeHtml(tc.id)}" title="Fetch real OHLCV candles from Twelve Data" class="h-7 px-2 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-emerald-50/70 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-900/50 text-[11px] font-medium text-emerald-700 dark:text-emerald-300 inline-flex items-center gap-1 transition">
+                  <button type="button" data-fetch-tc="${escapeHtml(tc.id)}" title="Fetch date-matched real OHLCV candles" class="h-7 px-2 rounded-lg border ${cd.isLive ? 'border-emerald-700 bg-emerald-950/60 text-emerald-300' : 'border-sky-700 bg-sky-950/60 text-sky-300'} hover:brightness-110 text-[11px] font-medium inline-flex items-center gap-1 transition">
                     <i data-lucide="refresh-cw" class="w-3 h-3"></i>
-                    <span class="hidden sm:inline">${tc.source === 'ohlc' ? 'Live' : 'Fetch'}</span>
+                    <span class="hidden sm:inline">${cd.isLive ? 'Live' : 'Fetch'}</span>
                   </button>
-                  <button type="button" data-dl-tc="${escapeHtml(tc.id)}" title="Download PNG snapshot" class="h-7 px-2 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-medium text-slate-600 dark:text-slate-300 inline-flex items-center gap-1 transition">
+                  <button type="button" data-dl-tc="${escapeHtml(tc.id)}" title="Download PNG snapshot" class="h-7 px-2 rounded-lg border border-slate-700 hover:bg-slate-800 text-[11px] font-medium text-slate-300 inline-flex items-center gap-1 transition">
                     <i data-lucide="download" class="w-3 h-3"></i>
                     <span class="hidden sm:inline">PNG</span>
                   </button>
-                  <button type="button" data-del-tc="${escapeHtml(tc.id)}" title="Remove chart" class="h-7 w-7 rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/50 text-slate-400 hover:text-rose-600 inline-flex items-center justify-center transition">
+                  <button type="button" data-del-tc="${escapeHtml(tc.id)}" title="Remove chart" class="h-7 w-7 rounded-lg hover:bg-rose-950/60 text-slate-400 hover:text-rose-400 inline-flex items-center justify-center transition">
                     <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
                   </button>
                 </div>
               </div>
-              <div class="rounded-xl border border-slate-200/80 dark:border-slate-800 overflow-hidden bg-white dark:bg-slate-900">
-                <canvas data-tc-canvas="${escapeHtml(tc.id)}" class="w-full h-[270px] sm:h-[290px] block cursor-crosshair"></canvas>
+              <div class="rounded-xl border border-slate-800/90 overflow-hidden bg-[#0d1117]">
+                <canvas data-tc-canvas="${escapeHtml(tc.id)}" class="w-full h-[285px] sm:h-[305px] block cursor-crosshair"></canvas>
               </div>
-              <div class="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 px-0.5 tabular">
-                <span>${escapeHtml(tc.candles ? tc.timeframe || tf : tf)} • ${tc.qty} sh</span>
-                <span>Entry $${Number(tc.entryPrice).toFixed(2)} → Exit $${Number(tc.exitPrice).toFixed(2)}</span>
+              <div class="flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-slate-400 px-0.5 tabular">
+                <div class="flex items-center gap-2.5 flex-wrap">
+                  <span>${escapeHtml(tf)} · ${tc.qty} sh</span>
+                  <span>RVOL <strong class="text-slate-200">${rvolStr}</strong></span>
+                  <span>CLV <strong class="text-slate-200">${clvStr}</strong></span>
+                  <span>vs E20 <strong class="text-slate-200">${emaStr}</strong></span>
+                  ${vwapStr ? `<span>vs VWAP <strong class="text-indigo-300">${vwapStr}</strong></span>` : ''}
+                </div>
+                <span class="text-slate-300">ENT $${Number(tc.entryPrice).toFixed(2)} → EXT $${Number(tc.exitPrice).toFixed(2)}</span>
               </div>
             </div>
           `;
@@ -3835,52 +4161,38 @@
         items.forEach(tc => {
           const canvas = grid.querySelector(`canvas[data-tc-canvas="${CSS.escape(tc.id)}"]`);
           if (!canvas) return;
-          let chartData;
-          if (tc.candles && tc.candles.length >= 3) {
-            const entryIdx = Math.floor(tc.candles.length * 0.35);
-            const exitIdx = Math.floor(tc.candles.length * 0.75);
-            chartData = { bars: tc.candles, entryIdx, exitIdx };
-          } else {
-            chartData = generatePreviewCandles(tc, tf);
-          }
+          const cd = chartMap.get(tc.id);
+          const tcForDraw = Object.assign({}, tc, { source: cd.isLive ? 'ohlc' : 'preview' });
 
-          drawTradeChartCanvas(canvas, tc, chartData.bars, chartData.entryIdx, chartData.exitIdx, null, tf);
+          drawTradeChartCanvas(canvas, tcForDraw, cd.bars, cd.entryIdx, cd.exitIdx, null, tf);
 
           canvas.addEventListener('mousemove', ev => {
             const rect = canvas.getBoundingClientRect();
-            const relX = ev.clientX - rect.left - 42;
-            const plotW = Math.max(80, rect.width - 90);
-            const idx = Math.max(0, Math.min(chartData.bars.length - 1, Math.floor((relX / plotW) * chartData.bars.length)));
-            drawTradeChartCanvas(canvas, tc, chartData.bars, chartData.entryIdx, chartData.exitIdx, idx, tf);
+            const relX = ev.clientX - rect.left - 10;
+            const plotW = Math.max(80, rect.width - 64);
+            const idx = Math.max(0, Math.min(cd.bars.length - 1, Math.floor((relX / plotW) * cd.bars.length)));
+            drawTradeChartCanvas(canvas, tcForDraw, cd.bars, cd.entryIdx, cd.exitIdx, idx, tf);
           });
           canvas.addEventListener('mouseleave', () => {
-            drawTradeChartCanvas(canvas, tc, chartData.bars, chartData.entryIdx, chartData.exitIdx, null, tf);
+            drawTradeChartCanvas(canvas, tcForDraw, cd.bars, cd.entryIdx, cd.exitIdx, null, tf);
           });
 
           const fetchBtn = grid.querySelector(`button[data-fetch-tc="${CSS.escape(tc.id)}"]`);
           if (fetchBtn) {
             fetchBtn.addEventListener('click', async () => {
-              const useAlpaca = state.apiProvider === 'alpaca' && hasAlpacaKeys();
-              if (!useAlpaca && !getTdKey()) {
-                openModal('api-modal');
-                showToast('Add your Alpaca or Twelve Data API key to load real candles.', 'info');
-                return;
-              }
               fetchBtn.disabled = true;
               try {
-                const bars = useAlpaca
-                  ? await fetchAlpacaBars(tc.symbol, tf, 55)
-                  : await fetchTdTimeSeries(tc.symbol, mapTfToTdInterval(tf), 55);
-                if (bars && bars.length >= 3) {
-                  tc.candles = bars;
-                  tc.timeframe = tf;
-                  tc.source = 'ohlc';
-                  saveState();
-                  renderTradeCharts();
-                  showToast(`Loaded ${bars.length} real ${tf} candles for ${tc.symbol}`);
-                }
+                const bars = await fetchRealCandlesForTrade(tc, tf);
+                saveState();
+                renderTradeCharts();
+                showToast(`Loaded ${bars.length} real ${tf} candles for ${tc.symbol}`);
               } catch (err) {
-                showToast(err.message || `Could not fetch ${tc.symbol} candles.`, 'error');
+                if (err.message === 'NO_API_KEY') {
+                  openModal('api-modal');
+                  showToast('Add your Alpaca or Twelve Data API key to load real candles.', 'info');
+                } else {
+                  showToast(err.message || `Could not fetch ${tc.symbol} candles.`, 'error');
+                }
               } finally {
                 fetchBtn.disabled = false;
               }
@@ -3890,7 +4202,7 @@
           const dlBtn = grid.querySelector(`button[data-dl-tc="${CSS.escape(tc.id)}"]`);
           if (dlBtn) {
             dlBtn.addEventListener('click', () => {
-              drawTradeChartCanvas(canvas, tc, chartData.bars, chartData.entryIdx, chartData.exitIdx, null, tf);
+              drawTradeChartCanvas(canvas, tcForDraw, cd.bars, cd.entryIdx, cd.exitIdx, null, tf);
               const link = document.createElement('a');
               link.download = `${tc.symbol}_${tc.date}_${tf}.png`;
               link.href = canvas.toDataURL('image/png');
@@ -5629,6 +5941,40 @@
           state.tcTimeframe = e.target.value;
           renderTradeCharts();
         });
+        const btnTcFetchAll = document.getElementById('btn-tc-fetch-all');
+        if (btnTcFetchAll) {
+          btnTcFetchAll.addEventListener('click', async () => {
+            const useAlpaca = state.apiProvider === 'alpaca' && hasAlpacaKeys();
+            if (!useAlpaca && !getTdKey()) {
+              openModal('api-modal');
+              showToast('Add your Alpaca or Twelve Data API key to load real candles.', 'info');
+              return;
+            }
+            const tf = state.tcTimeframe;
+            const statusEl = document.getElementById('tc-fetch-status');
+            btnTcFetchAll.disabled = true;
+            let ok = 0, fail = 0;
+            const failedSyms = [];
+            for (let i = 0; i < state.tradeCharts.length; i++) {
+              const tc = state.tradeCharts[i];
+              if (statusEl) statusEl.textContent = `${i + 1}/${state.tradeCharts.length} ${tc.symbol}...`;
+              try {
+                await fetchRealCandlesForTrade(tc, tf);
+                ok++;
+              } catch (err) {
+                fail++;
+                failedSyms.push(tc.symbol);
+              }
+            }
+            saveState();
+            renderTradeCharts();
+            if (statusEl) {
+              statusEl.textContent = fail ? `${ok} live · ${fail} skipped` : `${ok} live (${tf})`;
+            }
+            btnTcFetchAll.disabled = false;
+            showToast(fail ? `Loaded ${ok} live charts (${failedSyms.join(', ')} skipped)` : `Loaded ${ok} real ${tf} charts!`);
+          });
+        }
         document.getElementById('btn-add-trade-chart').addEventListener('click', () => {
           document.getElementById('tc-date').value = TODAY_STR;
           openModal('trade-chart-modal');
