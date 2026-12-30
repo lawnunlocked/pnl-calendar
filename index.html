@@ -1807,9 +1807,9 @@
         return hh * 60 + mm;
       }
 
-      function findBarIndexForTrade(bars, tradeDate, timeStr, targetPrice, fallbackFrac, isDaily) {
-        if (!bars || !bars.length) return 0;
-        const tDate = (tradeDate || '').slice(0, 10);
+      function findEntryAndExitIndices(bars, tc, isDaily) {
+        if (!bars || !bars.length) return { entryIdx: 0, exitIdx: 0, estimated: true };
+        const tDate = (tc.date || '').slice(0, 10);
         const dayMatches = [];
         for (let i = 0; i < bars.length; i++) {
           const b = bars[i];
@@ -1820,37 +1820,58 @@
         }
 
         if (isDaily) {
-          if (dayMatches.length) return dayMatches[dayMatches.length - 1].i;
-          return Math.max(0, Math.min(bars.length - 1, Math.floor(bars.length * fallbackFrac)));
+          const idx = dayMatches.length ? dayMatches[dayMatches.length - 1].i : Math.floor(bars.length * 0.72);
+          return { entryIdx: idx, exitIdx: idx, estimated: false };
         }
 
         const pool = dayMatches.length ? dayMatches : bars.map((b, i) => ({ i, mins: tcParseClockMins(b.time) }));
-        const targetMins = tcParseClockMins(timeStr);
-        const isDefaultPlaceholderTime = (targetMins === 720 || targetMins === null);
+        const eMins = tcParseClockMins(tc.entryTime);
+        const xMins = tcParseClockMins(tc.exitTime);
+        const hasRealEntryTime = (eMins !== null && eMins !== 720);
+        const hasRealExitTime = (xMins !== null && xMins !== 720);
 
-        if (!isDefaultPlaceholderTime && pool.some(p => p.mins !== null)) {
-          let best = pool[0].i, bestDiff = Infinity;
+        // If exact non-placeholder timestamps were logged, match them directly
+        if (hasRealEntryTime && hasRealExitTime && pool.some(p => p.mins !== null)) {
+          let eBest = pool[0].i, eDiff = Infinity;
+          let xBest = pool[pool.length - 1].i, xDiff = Infinity;
           pool.forEach(p => {
             if (p.mins === null) return;
-            const d = Math.abs(p.mins - targetMins);
-            if (d < bestDiff) { bestDiff = d; best = p.i; }
+            const de = Math.abs(p.mins - eMins);
+            const dx = Math.abs(p.mins - xMins);
+            if (de < eDiff) { eDiff = de; eBest = p.i; }
+            if (dx < xDiff) { xDiff = dx; xBest = p.i; }
           });
-          if (bestDiff <= 45) return best;
+          if (eDiff <= 45 && xDiff <= 45) {
+            return { entryIdx: eBest, exitIdx: Math.max(eBest, xBest), estimated: false };
+          }
         }
 
-        // Price-proximity fallback inside trade date (handles placeholder 12:00 timestamps cleanly)
-        if (targetPrice > 0) {
-          let best = pool[0].i, bestDist = Infinity;
-          pool.forEach(p => {
-            const b = bars[p.i];
-            const dist = (targetPrice >= b.l && targetPrice <= b.h)
-              ? 0
-              : Math.min(Math.abs(targetPrice - b.h), Math.abs(targetPrice - b.l));
-            if (dist < bestDist) { bestDist = dist; best = p.i; }
-          });
-          return best;
+        // Chronological price-pair solver: pick best (entryIdx <= exitIdx) inside trade date
+        const barDist = (b, price) => {
+          if (!price || price <= 0) return 0;
+          if (price >= b.l && price <= b.h) return 0;
+          return Math.min(Math.abs(price - b.h), Math.abs(price - b.l));
+        };
+        const pSpan = Math.max(0.01, Math.max(...pool.map(p => bars[p.i].h)) - Math.min(...pool.map(p => bars[p.i].l)));
+        let bestE = pool[0].i, bestX = pool[pool.length - 1].i, bestScore = Infinity;
+        for (let a = 0; a < pool.length; a++) {
+          const ei = pool[a].i;
+          const de = barDist(bars[ei], tc.entryPrice) / pSpan;
+          for (let b = a; b < pool.length; b++) {
+            const xi = pool[b].i;
+            const dx = barDist(bars[xi], tc.exitPrice) / pSpan;
+            // Small tie-breaker favoring distinct bars and tighter realistic swing/intraday hold
+            const samePenalty = (a === b) ? 0.08 : 0;
+            const spanTie = (b - a) * 0.0005;
+            const score = de + dx + samePenalty + spanTie;
+            if (score < bestScore) {
+              bestScore = score;
+              bestE = ei;
+              bestX = xi;
+            }
+          }
         }
-        return pool[Math.floor(pool.length * fallbackFrac)].i;
+        return { entryIdx: bestE, exitIdx: bestX, estimated: true };
       }
 
       function computeTradeChartMetrics(tc, bars, entryIdx, exitIdx, isDaily) {
@@ -4092,9 +4113,8 @@
             ? tc.tfCandles[tf]
             : (tc.candles && tc.candles.length >= 3 && tc.timeframe === tf ? tc.candles : null);
           if (cached) {
-            const entryIdx = findBarIndexForTrade(cached, tc.date, tc.entryTime, tc.entryPrice, 0.35, isDaily);
-            const exitIdx = Math.max(entryIdx, findBarIndexForTrade(cached, tc.date, tc.exitTime, tc.exitPrice, 0.72, isDaily));
-            chartMap.set(tc.id, { bars: cached, entryIdx, exitIdx, isLive: true });
+            const matched = findEntryAndExitIndices(cached, tc, isDaily);
+            chartMap.set(tc.id, { bars: cached, entryIdx: matched.entryIdx, exitIdx: matched.exitIdx, isLive: true, estimated: matched.estimated });
           } else {
             const prev = generatePreviewCandles(tc, tf);
             chartMap.set(tc.id, { bars: prev.bars, entryIdx: prev.entryIdx, exitIdx: prev.exitIdx, isLive: false });
