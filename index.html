@@ -550,6 +550,7 @@
               <span class="text-slate-500 dark:text-slate-400">Sort</span>
               <select id="pl-sort-select" class="bg-transparent font-semibold text-slate-800 dark:text-slate-100 focus:outline-none">
                 <option value="priority_desc">A+ Priority (#1 Best)</option>
+                <option value="rs_desc">Highest RS (1–99)</option>
                 <option value="rvol_desc">Highest RVOL</option>
                 <option value="coil_asc">Tightest Coil</option>
                 <option value="room_desc">Most Room (R)</option>
@@ -3352,29 +3353,53 @@
         ctx.fillText(item.source === 'ohlc' ? (item.feedUsed === 'sip' ? `SIP ${tf} (15m dly)` : `Live ${tf}`) : `SIMULATED ${tf}`, pad.left + plotW + pad.right - 4, 14);
       }
 
-      async function fetchPlannerBarsForItem(item) {
+      async function runWithConcurrency(items, limit, worker) {
+        let nextIdx = 0;
+        const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+          while (nextIdx < items.length) {
+            const cur = nextIdx++;
+            await worker(items[cur], cur);
+          }
+        });
+        await Promise.all(runners);
+      }
+
+      async function fetchPlannerBarsForItem(item, forceDaily = false) {
         const useAlpaca = state.apiProvider === 'alpaca' && hasAlpacaKeys();
         const useTd = getTdKey();
         if (!useAlpaca && !useTd) return false;
-        const plannerBarCount = state.plannerTf === '1D' ? 60 : (state.plannerTf === '5m' ? 78 : 52);
+        const tf = state.plannerTf;
+        const plannerBarCount = tf === '1D' ? 60 : (tf === '5m' ? 78 : 52);
         const bars = useAlpaca
-          ? await fetchAlpacaBars(item.symbol, state.plannerTf, plannerBarCount)
-          : await fetchTdTimeSeries(item.symbol, mapTfToTdInterval(state.plannerTf), plannerBarCount);
+          ? await fetchAlpacaBars(item.symbol, tf, plannerBarCount)
+          : await fetchTdTimeSeries(item.symbol, mapTfToTdInterval(tf), plannerBarCount);
         if (bars && bars.length >= 6) {
           if (!item.tfBars || typeof item.tfBars !== 'object') item.tfBars = {};
-          item.tfBars[state.plannerTf] = bars;
+          item.tfBars[tf] = bars;
           item.candles = bars;
           item.source = 'ohlc';
-          item.tf = state.plannerTf;
+          item.tf = tf;
           item.feedUsed = bars._feed || (useAlpaca ? 'sip' : 'consolidated');
           try {
-            if (state.plannerTf === '1D') {
+            if (tf === '1D') {
               item.dailyCandles = bars;
+              item.dailyFetchedAt = TODAY_STR;
+              if (!state.peerDailyCache) state.peerDailyCache = {};
+              state.peerDailyCache[item.symbol] = bars;
             } else {
-              const dBars = useAlpaca
-                ? await fetchAlpacaBars(item.symbol, '1D', 60)
-                : await fetchTdTimeSeries(item.symbol, '1day', 60);
-              if (dBars && dBars.length >= 20) { item.dailyCandles = dBars; item.dailyFeedUsed = dBars._feed || item.feedUsed; if (!state.peerDailyCache) state.peerDailyCache = {}; state.peerDailyCache[item.symbol] = dBars; }
+              const hasFreshDaily = !forceDaily && item.dailyCandles && item.dailyCandles.length >= 20 && item.dailyFetchedAt === TODAY_STR;
+              if (!hasFreshDaily) {
+                const dBars = useAlpaca
+                  ? await fetchAlpacaBars(item.symbol, '1D', 60)
+                  : await fetchTdTimeSeries(item.symbol, '1day', 60);
+                if (dBars && dBars.length >= 20) {
+                  item.dailyCandles = dBars;
+                  item.dailyFetchedAt = TODAY_STR;
+                  item.dailyFeedUsed = dBars._feed || item.feedUsed;
+                  if (!state.peerDailyCache) state.peerDailyCache = {};
+                  state.peerDailyCache[item.symbol] = dBars;
+                }
+              }
             }
           } catch (_) {}
           return true;
@@ -3739,10 +3764,23 @@
           return { item, mode, bars, ta };
         });
 
-        const tierRank = v => v === 'A+ Setup' ? 4 : v === 'B Setup' ? 3 : v.startsWith('Watch') ? 2 : 1;
+        // Compute statistical Relative Strength peer percentile (1-99) across all tickers BEFORE sorting
+        if (analyzed.length) {
+          const sortedRs = analyzed.slice().sort((a, b) => (a.ta.rsRaw || 0) - (b.ta.rsRaw || 0));
+          const denom = Math.max(1, sortedRs.length - 1);
+          sortedRs.forEach((entry, idx) => {
+            const pct = sortedRs.length === 1 ? 50 : Math.max(1, Math.min(99, Math.round((idx / denom) * 98) + 1));
+            entry.ta.rsRank = pct;
+            entry.ta.priorityScore = Number((entry.ta.priorityScore + (pct / 100) * 25).toFixed(1));
+          });
+        }
+
+        const tierRank = v => v === 'GO (+EV)' ? 4 : v === 'WATCH' ? 3 : v === 'LOW EDGE' ? 2 : 1;
         const mtfRank = lvl => lvl === 'full' ? 2 : (lvl === 'partial' ? 1 : 0);
         if (sortMode === 'priority_desc') {
           analyzed.sort((a, b) => (tierRank(b.ta.verdict) - tierRank(a.ta.verdict)) || (mtfRank(b.ta.htf.mtfLevel) - mtfRank(a.ta.htf.mtfLevel)) || (b.ta.priorityScore - a.ta.priorityScore) || (b.ta.score - a.ta.score));
+        } else if (sortMode === 'rs_desc') {
+          analyzed.sort((a, b) => ((b.ta.rsRank || 0) - (a.ta.rsRank || 0)) || ((b.ta.rsRaw || 0) - (a.ta.rsRaw || 0)) || (b.ta.priorityScore - a.ta.priorityScore));
         } else if (sortMode === 'score_desc') {
           analyzed.sort((a, b) => (b.ta.score - a.ta.score) || (b.ta.priorityScore - a.ta.priorityScore));
         } else if (sortMode === 'score_asc') {
@@ -3757,18 +3795,8 @@
           analyzed.sort((a, b) => a.item.symbol.localeCompare(b.item.symbol));
         }
 
-        // Tag the top 3 A+ setups with #1, #2, #3 Focus badges (MTF Full first; never badge a Daily Clash!)
+        // Tag the top 3 GO (+EV) setups with #1, #2, #3 Focus badges (MTF Full first; never badge a Daily Clash!)
         let apRank = 0;
-        // Compute statistical Relative Strength peer percentile (1-99) across all tickers in watchlist
-        if (analyzed.length) {
-          const sortedRs = analyzed.slice().sort((a, b) => (a.ta.rsRaw || 0) - (b.ta.rsRaw || 0));
-          const denom = Math.max(1, sortedRs.length - 1);
-          sortedRs.forEach((entry, idx) => {
-            const pct = sortedRs.length === 1 ? 50 : Math.max(1, Math.min(99, Math.round((idx / denom) * 98) + 1));
-            entry.ta.rsRank = pct;
-            entry.ta.priorityScore = Number((entry.ta.priorityScore + (pct / 100) * 25).toFixed(1));
-          });
-        }
         const focusRanked = analyzed.slice().sort((a, b) =>
           (mtfRank(b.ta.htf.mtfLevel) - mtfRank(a.ta.htf.mtfLevel)) ||
           (b.ta.priorityScore - a.ta.priorityScore) ||
@@ -6178,20 +6206,31 @@
             statusEl.innerHTML = `<span class="break-words">${escapeHtml(msg)}</span><button type="button" onclick="this.parentElement.classList.add('hidden')" class="font-bold opacity-70 hover:opacity-100 shrink-0">&times;</button>`;
           };
           btn.disabled = true;
-          let ok = 0;
+          let ok = 0, done = 0;
+          const total = state.plannerItems.length;
           const failed = [];
+          const useAlpaca = state.apiProvider === 'alpaca' && hasAlpacaKeys();
+          const conc = useAlpaca ? 6 : 2;
+          const t0 = Date.now();
+          showPlStatus(`Refreshing ${state.plannerTf} bars (0/${total})...`, false);
           try {
-            for (const item of state.plannerItems) {
+            await runWithConcurrency(state.plannerItems, conc, async (item) => {
               try {
-                if (await fetchPlannerBarsForItem(item)) ok++;
+                if (await fetchPlannerBarsForItem(item, false)) ok++;
               } catch (itemErr) {
                 failed.push(item.symbol);
+              } finally {
+                done++;
+                if (statusEl && (done % 4 === 0 || done === total)) {
+                  const s = statusEl.querySelector('span');
+                  if (s) s.textContent = `Refreshing ${state.plannerTf} bars (${done}/${total})...`;
+                }
               }
-            }
-            if (state.apiProvider === 'alpaca' && hasAlpacaKeys()) {
+            });
+            if (useAlpaca) {
               if (!state.peerDailyCache) state.peerDailyCache = {};
               if (!state.regimeCache) state.regimeCache = {};
-              for (const idxSym of ['SPY', 'IWM']) {
+              const idxTasks = ['SPY', 'IWM'].map(async idxSym => {
                 try {
                   const idxBars = await fetchAlpacaBars(idxSym, '1D', 60);
                   if (idxBars && idxBars.length >= 25) {
@@ -6199,19 +6238,24 @@
                     state.regimeCache[idxSym] = computeRegimeFromBars(idxBars);
                   }
                 } catch (e) {}
-              }
+              });
               const peerSet = new Set();
               state.plannerItems.forEach(it => {
                 const grp = findThemeForSymbol(it.symbol);
                 if (grp) grp.peers.forEach(p => { if (p !== it.symbol && !getDailyBarsForAnySymbol(p)) peerSet.add(p); });
               });
-              for (const pSym of Array.from(peerSet).slice(0, 12)) {
-                try {
-                  const pb = await fetchAlpacaBars(pSym, '1D', 35);
-                  if (pb && pb.length >= 15) state.peerDailyCache[pSym] = pb;
-                } catch (e) {}
-              }
+              const peerList = Array.from(peerSet).slice(0, 12);
+              await Promise.all([
+                Promise.all(idxTasks),
+                runWithConcurrency(peerList, 6, async pSym => {
+                  try {
+                    const pb = await fetchAlpacaBars(pSym, '1D', 35);
+                    if (pb && pb.length >= 15) state.peerDailyCache[pSym] = pb;
+                  } catch (e) {}
+                })
+              ]);
             }
+            const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
             saveState();
             renderPlanner();
             if (failed.length) {
@@ -6220,7 +6264,7 @@
               showPlStatus(msg, ok === 0);
               showToast(msg, ok === 0 ? 'error' : 'info');
             } else {
-              const msg = `Loaded live ${state.plannerTf} bars for ${ok} ticker(s).`;
+              const msg = `Loaded live ${state.plannerTf} bars for ${ok} ticker(s) in ${elapsedSec}s.`;
               showPlStatus(msg, false);
               showToast(msg);
             }
