@@ -3100,15 +3100,15 @@
           reasons.push(`Wide/volatile recent bars (${(coilRatio * 100).toFixed(0)}% of prior range) — higher stop-out risk.`);
         }
 
-        // Metric 4: Multi-Window Relative Strength Proxy (weighted 20D/40D/60D ROC)
+        // Metric 4: Qullamaggie 1M / 3M / 6M Leaders Composite (21D / 63D / 126D)
         const rocAt = (k) => {
           if (htfBars.length <= k || htfBars[htfBars.length - 1 - k].c <= 0) return null;
           return ((htfBars[htfBars.length - 1].c - htfBars[htfBars.length - 1 - k].c) / htfBars[htfBars.length - 1 - k].c) * 100;
         };
-        const r20 = rocAt(20) ?? rocAt(Math.max(1, htfBars.length - 1)) ?? 0;
-        const r40 = rocAt(40) ?? r20;
-        const r60 = rocAt(59) ?? r40;
-        const rsRaw = Number(((isLong ? 1 : -1) * (0.40 * r20 + 0.35 * r40 + 0.25 * r60)).toFixed(1));
+        const rs1m = rocAt(21) ?? rocAt(Math.max(1, htfBars.length - 1)) ?? 0;
+        const rs3m = rocAt(63) ?? rs1m;
+        const rs6m = rocAt(126) ?? rs3m;
+        const rsRaw = Number(((isLong ? 1 : -1) * (0.40 * rs1m + 0.35 * rs3m + 0.25 * rs6m)).toFixed(1));
         if (rsRaw >= 25) {
           score += 12; factors.push({ label: `Mom +${Math.round(rsRaw)}%`, delta: 12 });
         } else if (rsRaw >= 10) {
@@ -3258,10 +3258,30 @@
           && clv >= 0.60;
 
         // Qualify each +EV lane independently
-        const isGoBO = !hasGateBlock && score >= 80 && htf.mtfLevel === 'full' && htf.roomR >= 2.5 && clv >= 0.65 && baseLiqOk && !isDailyExtended && !isChasingEntry;
-        const isGoEP = isLong && !hardRiskTrap && baseLiqOk && (hasCatalyst || gapPct >= 6.0) && rvolPace >= 2.5 && clv >= 0.65 && htf.roomR >= 2.0;
-        const isGoPB = isLong && !hardRiskTrap && baseLiqOk && maSupportHit && legMovePct >= 12 && clv >= 0.58 && (atrRatio <= 0.85 || rvolPace <= 1.15) && htf.roomR >= 2.0;
-        const isGoUR = isLong && !hardRiskTrap && baseLiqOk && isUndercutReclaim && htf.roomR >= 2.0;
+        // Qullamaggie Stop Width Dial (ADR multiple: <0.25 noise, 0.33-0.67 sweet spot, >1.0 BO / >1.5 EP wide)
+        const adrDollar = currPrice > 0 && adrPct > 0 ? currPrice * (adrPct / 100) : 0;
+        const stopAdrRatio = adrDollar > 0 ? rawRiskPerShare / adrDollar : 1;
+        const stopWidthState = stopAdrRatio < 0.25 ? 'NOISE'
+          : (stopAdrRatio <= 0.67 ? 'SWEET' : (stopAdrRatio <= 1.0 ? 'OK' : (stopAdrRatio <= 1.5 ? 'WIDE_BO' : 'WIDE')));
+        if (stopWidthState === 'NOISE') disqualifiers.push(`NOISE_STOP: ${stopAdrRatio.toFixed(2)}× ADR (<0.25×)`);
+
+        // Qullamaggie Daily Close Trail SMAs (10D for fast ADR>=5% names, 20D for slower names)
+        const trailSma10 = calcSmaTail(maCloses, 10);
+        const trailSma20 = calcSmaTail(maCloses, 20);
+        const fastMover = adrPct >= 5.0;
+        const trailLabel = fastMover
+          ? `Close < 10D${trailSma10 ? ` ($${trailSma10.toFixed(2)})` : ''}`
+          : `Close < 20D${trailSma20 ? ` ($${trailSma20.toFixed(2)})` : ''}`;
+
+        // 30% max overnight cash-account cap (Qullamaggie rule: never >25-30% overnight per stock)
+        const maxOvernightCash = cashCap > 0 ? cashCap * 0.30 : 0;
+        const maxOvernightShares = (maxOvernightCash > 0 && entry > 0) ? Math.max(0, Math.floor(maxOvernightCash / entry)) : shares;
+
+        // Long-Only Qullamaggie +EV lanes (short setups intentionally excluded for cash account)
+        const isGoBO = isLong && !hasGateBlock && score >= 80 && htf.mtfLevel === 'full' && htf.roomR >= 2.5 && clv >= 0.65 && baseLiqOk && !isDailyExtended && !isChasingEntry && stopAdrRatio <= 1.0;
+        const isGoEP = isLong && !hardRiskTrap && baseLiqOk && (hasCatalyst || gapPct >= 8.0) && rvolPace >= 2.5 && clv >= 0.65 && htf.roomR >= 2.0 && stopAdrRatio <= 1.5;
+        const isGoPB = isLong && !hardRiskTrap && baseLiqOk && maSupportHit && legMovePct >= 12 && clv >= 0.58 && (atrRatio <= 0.85 || rvolPace <= 1.15) && htf.roomR >= 2.0 && stopAdrRatio <= 1.0;
+        const isGoUR = isLong && !hardRiskTrap && baseLiqOk && isUndercutReclaim && htf.roomR >= 2.0 && stopAdrRatio <= 1.0;
 
         const isHardTrap = disqualifiers.length > 0 && (clv < 0.40 || isChasingEntry || isDailyExtended || (!isIexFeed && dVolM < 10) || htf.roomR < 1.5 || frictionPct > 30);
 
@@ -3272,7 +3292,7 @@
         } else if (isGoEP) {
           verdict = 'GO (+EV)'; setupTag = 'EP'; setupLabel = 'Catalyst EP';
           verdictCls = 'bg-amber-500 text-slate-950'; setupBadgeCls = 'bg-amber-500 text-slate-950';
-          reasons.unshift(`Catalyst EP: ${gapPct >= 6 ? `gap +${gapPct.toFixed(1)}%` : 'catalyst flagged'} on ${rvolPace.toFixed(1)}× pace (DAILY_EXT bypassed).`);
+          reasons.unshift(`Catalyst EP: ${gapPct >= 8 ? `gap +${gapPct.toFixed(1)}%` : 'catalyst flagged'} on ${rvolPace.toFixed(1)}× pace (DAILY_EXT bypassed).`);
         } else if (isGoPB) {
           verdict = 'GO (+EV)'; setupTag = 'PB'; setupLabel = 'MA Pullback';
           verdictCls = 'bg-sky-600 text-white'; setupBadgeCls = 'bg-sky-600 text-white';
@@ -3305,7 +3325,7 @@
           currPrice, vwap, vwapSeries, avwap, orbHigh, orbLow, r1, s1, rvol, priorityScore,
           boEntry, pbEntry, entry, entryLabel, stop, target2R,
           riskPerShare, shares, sharesByRisk, cashCapped, posValue, maxReward, maxLoss, rUnit, hasCatalyst, catalystLabel, aPlusMisses,
-          htf, factors, failedGates, disqualifiers, dVolM, adrPct, legMovePct, rsRaw, rsRank, levelTouches, coilRatio, atrRatio, clv, rvolPace, slipBuf, rawRiskPerShare, frictionPct, target3R, maxReward3R, priorityScore, score, verdict, verdictCls, setupTag, setupLabel, setupBadgeCls, reasons
+          htf, factors, failedGates, disqualifiers, dVolM, adrPct, legMovePct, rsRaw, rsRank, rs1m, rs3m, rs6m, gapPct, stopAdrRatio, stopWidthState, trailSma10, trailSma20, trailLabel, maxOvernightCash, maxOvernightShares, levelTouches, coilRatio, atrRatio, clv, rvolPace, slipBuf, rawRiskPerShare, frictionPct, target3R, maxReward3R, priorityScore, score, verdict, verdictCls, setupTag, setupLabel, setupBadgeCls, reasons
         };
       }
 
@@ -3480,7 +3500,7 @@
         const useTd = getTdKey();
         if (!useAlpaca && !useTd) return false;
         const tf = state.plannerTf;
-        const plannerBarCount = tf === '1D' ? 60 : (tf === '5m' ? 78 : 52);
+        const plannerBarCount = tf === '1D' ? 135 : (tf === '5m' ? 78 : 52);
         const bars = useAlpaca
           ? await fetchAlpacaBars(item.symbol, tf, plannerBarCount)
           : await fetchTdTimeSeries(item.symbol, mapTfToTdInterval(tf), plannerBarCount);
@@ -3501,8 +3521,8 @@
               const hasFreshDaily = !forceDaily && item.dailyCandles && item.dailyCandles.length >= 20 && item.dailyFetchedAt === TODAY_STR;
               if (!hasFreshDaily) {
                 const dBars = useAlpaca
-                  ? await fetchAlpacaBars(item.symbol, '1D', 60)
-                  : await fetchTdTimeSeries(item.symbol, '1day', 60);
+                  ? await fetchAlpacaBars(item.symbol, '1D', 135)
+                  : await fetchTdTimeSeries(item.symbol, '1day', 135);
                 if (dBars && dBars.length >= 20) {
                   item.dailyCandles = dBars;
                   item.dailyFetchedAt = TODAY_STR;
@@ -3558,9 +3578,9 @@
         const volTop = pad.top + priceH + fullH * 0.02;
 
         const closes = dailyBars.map(b => b.c);
-        const sma20All = computeSmaSeries(closes, 20);
-        const sma50All = computeSmaSeries(closes, 50);
-        const sma200All = computeSmaSeries(closes, 200);
+        const sma20All = computeSmaSeries(closes, 10);
+        const sma50All = computeSmaSeries(closes, 20);
+        const sma200All = computeSmaSeries(closes, 50);
         const off = Math.max(0, dailyBars.length - n);
         const sma20 = sma20All.slice(off);
         const sma50 = sma50All.slice(off);
@@ -3769,13 +3789,13 @@
         ctx.font = '600 8px Inter, system-ui, sans-serif';
         let lx = pad.left + 2;
         ctx.fillStyle = '#c084fc';
-        const t20 = `SMA20 ${l20 ? l20.toFixed(2) : '—'}`;
+        const t20 = `10D ${l20 ? l20.toFixed(2) : '—'}`;
         ctx.fillText(t20, lx, 12); lx += ctx.measureText(t20).width + 8;
         ctx.fillStyle = '#f59e0b';
-        const t50 = `SMA50 ${l50 ? l50.toFixed(2) : '—'}`;
+        const t50 = `20D ${l50 ? l50.toFixed(2) : '—'}`;
         ctx.fillText(t50, lx, 12); lx += ctx.measureText(t50).width + 8;
         ctx.fillStyle = '#38bdf8';
-        ctx.fillText(`SMA200 ${l200 ? l200.toFixed(2) : '—'}`, lx, 12);
+        ctx.fillText(`50D ${l200 ? l200.toFixed(2) : '—'}`, lx, 12);
         // Timeframe badge top-right
         ctx.fillStyle = '#94a3b8';
         ctx.textAlign = 'right';
@@ -4085,6 +4105,7 @@
                   <span title="${escapeHtml(ta.setupLabel || ta.verdict)}" class="text-[9px] font-bold px-1.5 py-0.5 rounded-full whitespace-nowrap ${ta.verdictCls}">${escapeHtml(ta.setupTag ? `GO · ${ta.setupTag}` : ta.verdict.replace(' Setup', ''))}</span>
                   <span class="text-[9px] font-bold px-1 py-0.5 rounded bg-slate-800 text-sky-300 whitespace-nowrap">ADR ${ta.adrPct.toFixed(1)}%</span>
                   <span class="text-[9px] font-bold px-1 py-0.5 rounded whitespace-nowrap ${ta.rsRank >= 80 ? 'bg-emerald-600/80 text-white' : ta.rsRank <= 25 ? 'bg-rose-700/80 text-white' : 'bg-slate-800 text-slate-300'}">RS ${ta.rsRank}</span>
+                  ${item.earningsSoon ? `<span title="Earnings within 3 days — Qullamaggie avoids new entries" class="text-[9px] font-bold px-1 py-0.5 rounded bg-amber-500 text-slate-950 whitespace-nowrap">EARN&lt;3D</span>` : ''}
                   ${autoTh.mapped ? `<span title="${escapeHtml(autoTh.tag)} · ${autoTh.peersUsed} peer(s) checked" class="text-[9px] font-bold px-1 py-0.5 rounded whitespace-nowrap ${thCls}">${escapeHtml(autoTh.short)} ${thIcon} ${thLead}</span>` : ''}
                 </div>
                 <div class="flex items-center gap-1.5 shrink-0">
@@ -4123,6 +4144,20 @@
                   <span>Room <strong>${ta.htf.roomR.toFixed(1)}R</strong></span>
                   <span>Slip <strong class="${ta.frictionPct > 30 ? 'text-rose-400' : 'text-slate-300'}">${(ta.frictionPct || 0).toFixed(0)}% of 1R</strong></span>
                 </div>
+                <div class="rounded-lg bg-slate-900/95 border border-slate-700/80 px-2 py-1.5 space-y-1 text-[9.5px]">
+                  <div class="flex flex-wrap items-center justify-between gap-1 tabular">
+                    <span><strong class="text-slate-300">RS 1M/3M/6M:</strong> <span class="${ta.rs1m >= 10 ? 'text-emerald-400' : 'text-slate-300'}">${ta.rs1m >= 0 ? '+' : ''}${Math.round(ta.rs1m)}%</span> · <span class="${ta.rs3m >= 25 ? 'text-emerald-400' : 'text-slate-300'}">${ta.rs3m >= 0 ? '+' : ''}${Math.round(ta.rs3m)}%</span> · <span class="${ta.rs6m >= 40 ? 'text-emerald-400' : 'text-slate-300'}">${ta.rs6m >= 0 ? '+' : ''}${Math.round(ta.rs6m)}%</span></span>
+                    <span class="font-bold px-1 py-0.5 rounded ${ta.stopWidthState === 'SWEET' ? 'bg-emerald-950 text-emerald-300 border border-emerald-700/60' : ta.stopWidthState === 'NOISE' ? 'bg-amber-950 text-amber-300 border border-amber-700/60' : (ta.stopWidthState === 'WIDE' || ta.stopWidthState === 'WIDE_BO') ? 'bg-rose-950 text-rose-300 border border-rose-700/60' : 'bg-slate-800 text-slate-300'}">Stop ${(ta.stopAdrRatio || 0).toFixed(2)}× ADR${ta.stopWidthState === 'SWEET' ? ' ✓' : ta.stopWidthState === 'NOISE' ? ' (noise)' : (ta.stopWidthState === 'WIDE' || ta.stopWidthState === 'WIDE_BO') ? ' (wide)' : ''}</span>
+                  </div>
+                  <div class="flex flex-wrap items-center justify-between gap-1 text-slate-300">
+                    <span><strong>Plan:</strong> ${(state.regimeCache && state.regimeCache.SPY && state.regimeCache.SPY.trend === 'up') ? 'Trim 1/3 Day 5 → BE' : 'Trim 1/2 Day 3 → BE'} · Trail <strong>${escapeHtml(ta.trailLabel || 'Close < 10D')}</strong></span>
+                    ${ta.maxOvernightCash > 0 ? `<span class="text-sky-300 font-semibold tabular">30% Cap: $${Math.round(ta.maxOvernightCash)} (${ta.maxOvernightShares} sh)</span>` : ''}
+                  </div>
+                  <div class="flex items-center justify-between gap-1 pt-0.5">
+                    <span class="text-[9px] text-slate-400">Entry sweet spot: 0.33–0.67× ADR · First 12m ORH</span>
+                    <button type="button" data-fv-earn="${escapeHtml(item.id)}" class="px-1.5 py-0.5 rounded text-[9px] font-bold border transition ${item.earningsSoon ? 'bg-amber-500 text-slate-950 border-amber-400' : 'bg-slate-800 text-slate-300 border-slate-700 hover:border-amber-500'}">${item.earningsSoon ? '✓ Earn <3d (Avoid)' : 'Flag Earn <3d'}</button>
+                  </div>
+                </div>
                 ${ta.disqualifiers && ta.disqualifiers.length ? `<div class="rounded bg-rose-950/60 border border-rose-800/60 px-2 py-1 text-[9.5px] text-rose-200 font-medium">${ta.disqualifiers.map(d => escapeHtml(d)).join(' · ')}</div>` : ''}
                 <div class="flex flex-wrap items-center justify-between gap-1.5 px-2 py-1 rounded bg-slate-900/90 border border-slate-800 text-[10px]">
                   <span><strong>Theme:</strong> ${autoTh.mapped ? `${escapeHtml(autoTh.tag)} (${autoTh.status.toUpperCase()} · ${autoTh.rsLeadership}${autoTh.ownRet !== null ? `, 20D ${autoTh.ownRet >= 0 ? '+' : ''}${autoTh.ownRet.toFixed(1)}%` : ''}${autoTh.peerAvgRet !== null ? ` vs peers ${autoTh.peerAvgRet >= 0 ? '+' : ''}${autoTh.peerAvgRet.toFixed(1)}%` : ''})` : 'Unmapped'}</span>
@@ -4155,6 +4190,13 @@
           if (c) drawFinvizGridCanvas(c, item, gridBars, gridTf, ta);
         });
 
+        grid.querySelectorAll('button[data-fv-earn]').forEach(eb => {
+          eb.addEventListener('click', e => {
+            e.stopPropagation();
+            const it = state.plannerItems.find(x => x.id === eb.getAttribute('data-fv-earn'));
+            if (it) { it.earningsSoon = !it.earningsSoon; saveState(); renderPlanner(); }
+          });
+        });
         grid.querySelectorAll('button[data-fv-star]').forEach(sb => {
           sb.addEventListener('click', e => {
             e.stopPropagation();
