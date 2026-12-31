@@ -3277,11 +3277,17 @@
         const maxOvernightCash = cashCap > 0 ? cashCap * 0.30 : 0;
         const maxOvernightShares = (maxOvernightCash > 0 && entry > 0) ? Math.max(0, Math.floor(maxOvernightCash / entry)) : shares;
 
-        // Long-Only Qullamaggie +EV lanes (short setups intentionally excluded for cash account)
-        const isGoBO = isLong && !hasGateBlock && score >= 80 && htf.mtfLevel === 'full' && htf.roomR >= 2.5 && clv >= 0.65 && baseLiqOk && !isDailyExtended && !isChasingEntry && stopAdrRatio <= 1.0;
-        const isGoEP = isLong && !hardRiskTrap && baseLiqOk && (hasCatalyst || gapPct >= 8.0) && rvolPace >= 2.5 && clv >= 0.65 && htf.roomR >= 2.0 && stopAdrRatio <= 1.5;
-        const isGoPB = isLong && !hardRiskTrap && baseLiqOk && maSupportHit && legMovePct >= 12 && clv >= 0.58 && (atrRatio <= 0.85 || rvolPace <= 1.15) && htf.roomR >= 2.0 && stopAdrRatio <= 1.0;
-        const isGoUR = isLong && !hardRiskTrap && baseLiqOk && isUndercutReclaim && htf.roomR >= 2.0 && stopAdrRatio <= 1.0;
+        // Guard against sub-$4 stocks & reverse-split / bad-tick spikes (e.g. +4707% artifacts like OMSW)
+        const dayChgPct = (prevD && prevD.c > 0 && lastD) ? Math.abs(((lastD.c - prevD.c) / prevD.c) * 100) : 0;
+        const priceOk = currPrice >= 4.0;
+        const noSplitSpike = gapPct <= 150 && dayChgPct <= 200;
+
+        // Pure Qullamaggie Long-Only +EV lanes: Breakout/Continuation (BO) & Episodic Pivot (EP)
+        // (PB and UR intentionally paused for now — can be re-enabled later.)
+        const isGoBO = isLong && priceOk && noSplitSpike && !hasGateBlock && score >= 80 && htf.mtfLevel === 'full' && htf.roomR >= 2.5 && clv >= 0.65 && baseLiqOk && !isDailyExtended && !isChasingEntry && stopAdrRatio <= 1.0;
+        const isGoEP = isLong && priceOk && noSplitSpike && !hardRiskTrap && baseLiqOk && (hasCatalyst || gapPct >= 8.0) && rvolPace >= 2.5 && clv >= 0.65 && htf.roomR >= 2.0 && stopAdrRatio <= 1.5;
+        const isGoPB = false;
+        const isGoUR = false;
 
         const isHardTrap = disqualifiers.length > 0 && (clv < 0.40 || isChasingEntry || isDailyExtended || (!isIexFeed && dVolM < 10) || htf.roomR < 1.5 || frictionPct > 30);
 
