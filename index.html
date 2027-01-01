@@ -3291,12 +3291,10 @@
         // Exact missing checklist for GO · BO (shown directly on every WATCH / LOW EDGE card)
         const aPlusMisses = [];
         if (!isLong) aPlusMisses.push('Long only');
-        if (!priceOk) aPlusMisses.push(`Price $${currPrice.toFixed(2)}<$4`);
         if (score < 80) aPlusMisses.push(`Score ${score}/80`);
         if (htf.mtfLevel !== 'full') aPlusMisses.push('MTF Full');
         if (clv < 0.65) aPlusMisses.push(`CLV ${clv.toFixed(2)}<0.65`);
         if (htf.roomR < 2.5) aPlusMisses.push(`Room ${htf.roomR.toFixed(1)}R<2.5`);
-        if (stopAdrRatio > 1.0) aPlusMisses.push(`Stop ${stopAdrRatio.toFixed(2)}×ADR`);
         if (isChasingEntry) aPlusMisses.push('Wait pullback (chasing)');
         if (isDailyExtended) aPlusMisses.push(`Ext +${dailyEma20ExtPct.toFixed(0)}%`);
         if (!isIexFeed && dVolM < 20) aPlusMisses.push(`Vol $${dVolM >= 10 ? Math.round(dVolM) : dVolM.toFixed(1)}M<$20M`);
@@ -3370,6 +3368,8 @@
         // Guard against sub-$4 stocks & reverse-split / bad-tick spikes (e.g. +4707% artifacts like OMSW)
         const dayChgPct = (prevD && prevD.c > 0 && lastD) ? Math.abs(((lastD.c - prevD.c) / prevD.c) * 100) : 0;
         const priceOk = currPrice >= 4.0;
+        if (!priceOk) aPlusMisses.unshift(`Price $${currPrice.toFixed(2)}<$4`);
+        if (stopAdrRatio > 1.0) aPlusMisses.push(`Stop ${stopAdrRatio.toFixed(2)}×ADR`);
         const noSplitSpike = gapPct <= 150 && dayChgPct <= 200;
 
         // Pure Qullamaggie Long-Only +EV lanes: Breakout/Continuation (BO) & Episodic Pivot (EP)
