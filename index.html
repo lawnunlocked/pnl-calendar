@@ -3055,6 +3055,7 @@
           : 0.5;
         // Session-normalized RVOL pace (projected full-day vs 20D daily avg volume)
         let rvolPace = rvol;
+        let sessElapsedMins = 390;
         const dAvgVol20 = htfBars.slice(-20).reduce((a, b) => a + (b.v || 0), 0) / Math.max(1, Math.min(20, htfBars.length));
         if (!isDailyView && dAvgVol20 > 0) {
           let sessStart = 0;
@@ -3064,7 +3065,8 @@
           const sessBars = bars.slice(sessStart);
           const cumSessVol = sessBars.reduce((a, b) => a + (b.v || 0), 0);
           const barMins = tf === '1m' ? 1 : (tf === '5m' ? 5 : (tf === '15m' ? 15 : 30));
-          const elapsedFrac = Math.max(0.08, Math.min(1, (sessBars.length * barMins) / 390));
+          sessElapsedMins = sessBars.length * barMins;
+          const elapsedFrac = Math.max(0.08, Math.min(1, sessElapsedMins / 390));
           rvolPace = (cumSessVol / elapsedFrac) / dAvgVol20;
         }
         const disqualifiers = [];
@@ -3285,7 +3287,10 @@
         // Pure Qullamaggie Long-Only +EV lanes: Breakout/Continuation (BO) & Episodic Pivot (EP)
         // (PB and UR intentionally paused for now — can be re-enabled later.)
         const isGoBO = isLong && priceOk && noSplitSpike && !hasGateBlock && score >= 80 && htf.mtfLevel === 'full' && htf.roomR >= 2.5 && clv >= 0.65 && baseLiqOk && !isDailyExtended && !isChasingEntry && stopAdrRatio <= 1.0;
-        const isGoEP = isLong && priceOk && noSplitSpike && !hardRiskTrap && baseLiqOk && (hasCatalyst || gapPct >= 8.0) && rvolPace >= 2.5 && clv >= 0.65 && htf.roomR >= 2.0 && stopAdrRatio <= 1.5;
+        // Strict Qullamaggie EP gate: Daily view OR opening 60m window only, >=10% gap (or >=5% w/ catalyst), >=3.0x RVOL pace
+        const epTimeframeOk = isDailyView || sessElapsedMins <= 60;
+        const epGapOk = (gapPct >= 10.0) || (hasCatalyst && gapPct >= 5.0);
+        const isGoEP = isLong && priceOk && noSplitSpike && !hardRiskTrap && baseLiqOk && epTimeframeOk && epGapOk && rvolPace >= 3.0 && clv >= 0.65 && htf.roomR >= 2.0 && stopAdrRatio <= 1.5;
         const isGoPB = false;
         const isGoUR = false;
 
