@@ -1960,11 +1960,12 @@
         const anchorMs = tradeDate ? Date.parse(`${tradeDate}T21:00:00Z`) : Date.now();
         const safeAnchor = isNaN(anchorMs) ? Date.now() : anchorMs;
         const nowCap = Date.now() - 16 * 60000;
-        const startMs = isDaily ? (safeAnchor - 150 * 86400000) : (safeAnchor - 6 * 86400000);
+        const isOneMin = alpacaTf === '1Min';
+        const startMs = isDaily ? (safeAnchor - 150 * 86400000) : (isOneMin ? (safeAnchor - 12 * 3600000) : (safeAnchor - 6 * 86400000));
         const endMs = Math.min(nowCap, isDaily ? (safeAnchor + 14 * 86400000) : (safeAnchor + 4 * 3600000));
         const startIso = new Date(startMs).toISOString();
         const endIso = new Date(Math.max(startMs + 3600000, endMs)).toISOString();
-        const fetchLimit = isDaily ? 110 : Math.max(limit * 3, 220);
+        const fetchLimit = isDaily ? 110 : (isOneMin ? 1000 : Math.max(limit * 3, 240));
 
         let usedFeed = 'sip';
         let data;
@@ -2184,7 +2185,7 @@
         ctx.restore();
 
         // Lower Volume histogram
-        const barW = Math.max(2, Math.min(9, stepX * 0.66));
+        const barW = Math.max(1, Math.min(9, stepX * 0.72));
         bars.forEach((b, i) => {
           const isUp = b.c >= b.o;
           const y = yVol(b.v || 0);
@@ -4362,9 +4363,10 @@
         if (!useAlpaca && !getTdKey()) {
           throw new Error('NO_API_KEY');
         }
+        const tcLimit = tf === '1D' ? 90 : (tf === '1m' ? 390 : (tf === '5m' ? 78 : 52));
         const bars = useAlpaca
-          ? await fetchAlpacaBarsForDate(tc.symbol, tf, tc.date, tf === '1D' ? 90 : 85)
-          : await fetchTdBarsForDate(tc.symbol, tf, tc.date, tf === '1D' ? 90 : 85);
+          ? await fetchAlpacaBarsForDate(tc.symbol, tf, tc.date, tcLimit)
+          : await fetchTdBarsForDate(tc.symbol, tf, tc.date, tcLimit);
         if (!bars || bars.length < 3) throw new Error(`No ${tf} candles returned for ${tc.symbol}.`);
         tc.tfCandles = tc.tfCandles || {};
         tc.tfCandles[tf] = bars;
