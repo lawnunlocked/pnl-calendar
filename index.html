@@ -590,15 +590,11 @@
           </div>
           <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
             <button id="btn-pl-toggle-starred" type="button" class="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 font-semibold whitespace-nowrap transition hover:border-amber-400">☆ Watchlist (<span id="pl-starred-count">0</span>)</button>
-            <button id="btn-pl-toggle-autowl" type="button" class="h-8 px-2.5 rounded-lg border border-amber-300 dark:border-amber-700/80 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 font-semibold whitespace-nowrap transition hover:bg-amber-100 dark:hover:bg-amber-900/50">★ Auto GO (<span id="pl-autowl-count">0</span>)</button>
             <button id="btn-pl-prune-avoid" type="button" class="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-slate-600 dark:text-slate-300 hover:text-rose-600 font-medium whitespace-nowrap transition">Prune Traps</button>
             <button id="btn-pl-prune-below-b" type="button" class="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-amber-50 dark:hover:bg-amber-950/40 text-slate-600 dark:text-slate-300 hover:text-amber-700 font-medium whitespace-nowrap transition">Keep GO/Watch</button>
             <button id="btn-pl-clear-all" type="button" class="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-slate-500 dark:text-slate-400 hover:text-rose-600 font-medium whitespace-nowrap transition">Clear</button>
           </div>
         </div>
-
-        <!-- Automatic A+ Multi-Timeframe Watchlist Panel -->
-        <div id="pl-auto-wl-panel" class="hidden rounded-xl border border-amber-300/80 dark:border-amber-800/70 bg-amber-50/50 dark:bg-amber-950/20 p-3 space-y-2"></div>
 
         <div id="pl-refresh-status" class="hidden rounded-xl border px-3 py-2 text-xs font-medium flex items-start justify-between gap-2"></div>
         <div id="pl-context-banner" class="rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/80 dark:bg-slate-900/70 p-3 space-y-2.5"></div>
@@ -2333,15 +2329,99 @@
         return '1Day';
       }
 
-      async function alpacaFetchJson(pathWithQuery) {
+      async function alpacaFetchJson(pathWithQuery, retries = 3) {
         const url = `${alpacaBaseUrl()}${pathWithQuery}`;
-        const resp = await fetch(url, { headers: alpacaHeaders() });
-        if (!resp.ok) {
-          let detail = '';
-          try { const j = await resp.json(); detail = j.message || j.error || ''; } catch (e) {}
-          throw new Error(detail || `Alpaca HTTP ${resp.status}`);
+        for (let attempt = 0; attempt <= retries; attempt++) {
+          const resp = await fetch(url, { headers: alpacaHeaders() });
+          if (resp.status === 429 && attempt < retries) {
+            const ra = Number(resp.headers.get('Retry-After'));
+            const waitMs = (ra > 0 ? ra * 1000 : (1200 * Math.pow(2, attempt)));
+            await new Promise(r => setTimeout(r, Math.min(waitMs, 6000)));
+            continue;
+          }
+          if (!resp.ok) {
+            let detail = '';
+            try { const j = await resp.json(); detail = j.message || j.error || ''; } catch (e) {}
+            const err = new Error(detail || `Alpaca HTTP ${resp.status}`);
+            err.status = resp.status;
+            throw err;
+          }
+          return resp.json();
         }
-        return resp.json();
+      }
+
+      // Multi-symbol batch bars fetcher: 30 symbols per HTTP call (avoids Alpaca 200 req/min 429 limit!)
+      async function fetchAlpacaBarsBatch(symbols, tf, limit = 60, onChunkDone = null) {
+        const uniq = Array.from(new Set(symbols.map(s => String(s || '').trim().toUpperCase()).filter(Boolean)));
+        const out = new Map();
+        if (!uniq.length) return out;
+        const alpacaTf = mapTfToAlpaca(tf);
+        const isDaily = alpacaTf === '1Day';
+        const lookbackDays = isDaily ? (limit > 80 ? 220 : 120) : (alpacaTf === '15Min' || alpacaTf === '30Min' ? 10 : 5);
+        const startIso = new Date(Date.now() - lookbackDays * 86400000).toISOString();
+        const endIso = new Date(Date.now() - 16 * 60000).toISOString();
+        const chunkSize = 25;
+
+        for (let i = 0; i < uniq.length; i += chunkSize) {
+          const chunk = uniq.slice(i, i + chunkSize);
+          const symParam = encodeURIComponent(chunk.join(','));
+          const grouped = {};
+          let usedFeed = 'sip';
+          let pageToken = '';
+          let pages = 0;
+          try {
+            do {
+              const pt = pageToken ? `&page_token=${encodeURIComponent(pageToken)}` : '';
+              const q = `/v2/stocks/bars?symbols=${symParam}&timeframe=${encodeURIComponent(alpacaTf)}&start=${encodeURIComponent(startIso)}&end=${encodeURIComponent(endIso)}&limit=10000&feed=sip${pt}`;
+              const data = await alpacaFetchJson(q);
+              const barsObj = (data && data.bars) ? data.bars : {};
+              Object.keys(barsObj).forEach(sym => {
+                if (!grouped[sym]) grouped[sym] = [];
+                grouped[sym].push(...barsObj[sym]);
+              });
+              pageToken = data && data.next_page_token ? data.next_page_token : '';
+              pages++;
+            } while (pageToken && pages < 12);
+          } catch (sipErr) {
+            usedFeed = 'iex';
+            pageToken = '';
+            pages = 0;
+            Object.keys(grouped).forEach(k => delete grouped[k]);
+            do {
+              const pt = pageToken ? `&page_token=${encodeURIComponent(pageToken)}` : '';
+              const q = `/v2/stocks/bars?symbols=${symParam}&timeframe=${encodeURIComponent(alpacaTf)}&start=${encodeURIComponent(startIso)}&limit=10000&feed=iex${pt}`;
+              const data = await alpacaFetchJson(q);
+              const barsObj = (data && data.bars) ? data.bars : {};
+              Object.keys(barsObj).forEach(sym => {
+                if (!grouped[sym]) grouped[sym] = [];
+                grouped[sym].push(...barsObj[sym]);
+              });
+              pageToken = data && data.next_page_token ? data.next_page_token : '';
+              pages++;
+            } while (pageToken && pages < 12);
+          }
+
+          chunk.forEach(sym => {
+            const raw = Array.isArray(grouped[sym]) ? grouped[sym] : [];
+            const filtered = isDaily ? raw : raw.filter(b => isRegularMarketHourET(b.t));
+            const picked = (filtered.length >= 6 ? filtered : raw).slice(-limit);
+            if (picked.length >= 6) {
+              const mapped = picked.map(b => ({
+                time: formatBarTimeET(b.t, isDaily),
+                datetime: b.t,
+                o: Number(b.o) || 0,
+                h: Number(b.h) || 0,
+                l: Number(b.l) || 0,
+                c: Number(b.c) || 0,
+                v: Number(b.v) || 0
+              }));
+              mapped._feed = usedFeed;
+              out.set(sym, mapped);
+            }
+          });
+          if (typeof onChunkDone === 'function') onChunkDone(Math.min(uniq.length, i + chunk.length), uniq.length);
+        }
+        return out;
       }
 
       function formatBarTimeET(isoStr, isDaily) {
@@ -3208,12 +3288,20 @@
         const hasCatalyst = Boolean(manualCatalyst) || hasAutoCatalyst;
         const catalystLabel = manualCatalyst ? 'News/Cat' : (rvol >= 2.0 ? 'Vol Shock' : (legMovePct >= 30 ? 'Big Move' : ''));
 
-        // Elite A+ Requirements: high score, zero gates, MTF Full, strong liquidity/ADR/momentum
+        // Exact missing checklist for GO · BO (shown directly on every WATCH / LOW EDGE card)
         const aPlusMisses = [];
+        if (!isLong) aPlusMisses.push('Long only');
+        if (!priceOk) aPlusMisses.push(`Price $${currPrice.toFixed(2)}<$4`);
+        if (score < 80) aPlusMisses.push(`Score ${score}/80`);
         if (htf.mtfLevel !== 'full') aPlusMisses.push('MTF Full');
-        if (!isIexFeed && dVolM < 20) aPlusMisses.push('$20M+ Vol');
-        if (adrPct < 3.5) aPlusMisses.push('ADR ≥3.5%');
-        if (rvol < 1.1) aPlusMisses.push('RVOL ≥1.1×');
+        if (clv < 0.65) aPlusMisses.push(`CLV ${clv.toFixed(2)}<0.65`);
+        if (htf.roomR < 2.5) aPlusMisses.push(`Room ${htf.roomR.toFixed(1)}R<2.5`);
+        if (stopAdrRatio > 1.0) aPlusMisses.push(`Stop ${stopAdrRatio.toFixed(2)}×ADR`);
+        if (isChasingEntry) aPlusMisses.push('Wait pullback (chasing)');
+        if (isDailyExtended) aPlusMisses.push(`Ext +${dailyEma20ExtPct.toFixed(0)}%`);
+        if (!isIexFeed && dVolM < 20) aPlusMisses.push(`Vol $${dVolM >= 10 ? Math.round(dVolM) : dVolM.toFixed(1)}M<$20M`);
+        if (adrPct < 3.5) aPlusMisses.push(`ADR ${adrPct.toFixed(1)}%<3.5%`);
+        if (hasGateBlock && aPlusMisses.length === 0) aPlusMisses.push(...failedGates.slice(0, 2));
 
         if (!isIexFeed && dVolM < 10) disqualifiers.push(`THIN_LIQ: $${dVolM.toFixed(1)}M/day (<$10M)`);
         if (rvolPace < 0.85) disqualifiers.push(`LOW_RVOL_PACE: ${rvolPace.toFixed(2)}× (<0.85×)`);
@@ -3827,6 +3915,7 @@
       function renderAutoWatchlist() {
         const countEl = document.getElementById('pl-autowl-count');
         const panel = document.getElementById('pl-auto-wl-panel');
+        if (!panel) return;
         const list = Array.isArray(state.autoWatchlist) ? state.autoWatchlist : [];
         if (countEl) countEl.textContent = String(list.length);
         if (!panel) return;
@@ -4127,6 +4216,14 @@
               <div data-fv-toggle="${escapeHtml(item.id)}" class="cursor-pointer relative">
                 <canvas data-fv-canvas="${escapeHtml(item.id)}" class="w-full h-[195px] sm:h-[210px] block"></canvas>
                 ${!isShowingActiveTf && tf !== '1D' ? `<div class="absolute top-5 left-2 px-1.5 py-0.5 rounded bg-amber-500/90 text-slate-950 text-[9px] font-bold">Tap Refresh for ${tf} bars</div>` : ''}
+              </div>
+              <div data-fv-toggle="${escapeHtml(item.id)}" class="cursor-pointer border-t border-slate-800/80 bg-[#0d1424] px-2.5 py-1 text-[9.5px] leading-snug flex flex-wrap items-center gap-1">
+                ${ta.verdict === 'GO (+EV)'
+                  ? `<span class="text-emerald-400 font-bold">✓ Ready (${escapeHtml(ta.setupTag || 'BO')})</span><span class="text-slate-400 tabular">· ENT $${ta.entry.toFixed(2)} · STP $${ta.stop.toFixed(2)} · Stop ${(ta.stopAdrRatio || 0).toFixed(2)}× ADR</span>`
+                  : ta.verdict === 'TRAP (-EV)'
+                    ? `<span class="text-rose-400 font-bold">Skip:</span><span class="text-rose-200/90 truncate">${escapeHtml((ta.disqualifiers && ta.disqualifiers.length) ? ta.disqualifiers.slice(0, 2).map(d => d.split(':')[0]).join(' · ') : (ta.aPlusMisses || []).slice(0, 3).join(' · '))}</span>`
+                    : `<span class="text-amber-300 font-bold">Needs:</span>${(ta.aPlusMisses || []).slice(0, 4).map(m => `<span class="px-1 py-0.2 rounded bg-slate-800 text-slate-200 border border-slate-700/80 tabular">${escapeHtml(m)}</span>`).join('')}${(ta.aPlusMisses && ta.aPlusMisses.length > 4) ? `<span class="text-slate-400">+${ta.aPlusMisses.length - 4}</span>` : ''}`
+                }
               </div>
               ${isOpen ? `
               <div class="border-t border-slate-800 bg-[#0f172a] p-2.5 space-y-2 text-[10px] text-slate-200">
@@ -6379,46 +6476,88 @@
           const t0 = Date.now();
           showPlStatus(`Refreshing ${state.plannerTf} bars (0/${total})...`, false);
           try {
-            await runWithConcurrency(state.plannerItems, conc, async (item) => {
-              try {
-                if (await fetchPlannerBarsForItem(item, false)) ok++;
-              } catch (itemErr) {
-                failed.push(item.symbol);
-              } finally {
-                done++;
-                if (statusEl && (done % 4 === 0 || done === total)) {
-                  const s = statusEl.querySelector('span');
-                  if (s) s.textContent = `Refreshing ${state.plannerTf} bars (${done}/${total})...`;
-                }
-              }
-            });
             if (useAlpaca) {
+              const tf = state.plannerTf;
+              const tfLimit = tf === '1D' ? 135 : (tf === '5m' ? 78 : 52);
+              const allSyms = state.plannerItems.map(it => it.symbol);
+              const tfMap = await fetchAlpacaBarsBatch(allSyms, tf, tfLimit, (cur, tot) => {
+                if (statusEl) {
+                  const s = statusEl.querySelector('span');
+                  if (s) s.textContent = `Batch loading ${tf} bars (${cur}/${tot})...`;
+                }
+              });
+
               if (!state.peerDailyCache) state.peerDailyCache = {};
               if (!state.regimeCache) state.regimeCache = {};
-              const idxTasks = ['SPY', 'IWM'].map(async idxSym => {
-                try {
-                  const idxBars = await fetchAlpacaBars(idxSym, '1D', 60);
-                  if (idxBars && idxBars.length >= 25) {
-                    state.peerDailyCache[idxSym] = idxBars;
-                    state.regimeCache[idxSym] = computeRegimeFromBars(idxBars);
-                  }
-                } catch (e) {}
-              });
-              const peerSet = new Set();
+
+              // Only batch-fetch 1D bars for tickers missing today's cache (+ SPY, IWM, and missing theme peers)
+              const needDaily = [];
+              if (tf !== '1D') {
+                state.plannerItems.forEach(it => {
+                  const fresh = it.dailyCandles && it.dailyCandles.length >= 20 && it.dailyFetchedAt === TODAY_STR;
+                  if (!fresh) needDaily.push(it.symbol);
+                });
+              }
+              needDaily.push('SPY', 'IWM');
               state.plannerItems.forEach(it => {
                 const grp = findThemeForSymbol(it.symbol);
-                if (grp) grp.peers.forEach(p => { if (p !== it.symbol && !getDailyBarsForAnySymbol(p)) peerSet.add(p); });
+                if (grp) grp.peers.forEach(p => { if (p !== it.symbol && !getDailyBarsForAnySymbol(p)) needDaily.push(p); });
               });
-              const peerList = Array.from(peerSet).slice(0, 12);
-              await Promise.all([
-                Promise.all(idxTasks),
-                runWithConcurrency(peerList, 6, async pSym => {
-                  try {
-                    const pb = await fetchAlpacaBars(pSym, '1D', 35);
-                    if (pb && pb.length >= 15) state.peerDailyCache[pSym] = pb;
-                  } catch (e) {}
-                })
-              ]);
+              const dailyMap = needDaily.length
+                ? await fetchAlpacaBarsBatch(Array.from(new Set(needDaily)), '1D', 135, (cur, tot) => {
+                    if (statusEl) {
+                      const s = statusEl.querySelector('span');
+                      if (s) s.textContent = `Syncing 1D history (${cur}/${tot})...`;
+                    }
+                  })
+                : new Map();
+
+              state.plannerItems.forEach(it => {
+                const b = tfMap.get(it.symbol);
+                if (b && b.length >= 6) {
+                  if (!it.tfBars || typeof it.tfBars !== 'object') it.tfBars = {};
+                  it.tfBars[tf] = b;
+                  it.candles = b;
+                  it.source = 'ohlc';
+                  it.tf = tf;
+                  it.feedUsed = b._feed || 'sip';
+                  ok++;
+                } else {
+                  failed.push(it.symbol);
+                }
+                const db = tf === '1D' ? b : dailyMap.get(it.symbol);
+                if (db && db.length >= 20) {
+                  it.dailyCandles = db;
+                  it.dailyFetchedAt = TODAY_STR;
+                  it.dailyFeedUsed = db._feed || 'sip';
+                  state.peerDailyCache[it.symbol] = db;
+                }
+              });
+
+              ['SPY', 'IWM'].forEach(idxSym => {
+                const idxBars = dailyMap.get(idxSym);
+                if (idxBars && idxBars.length >= 25) {
+                  state.peerDailyCache[idxSym] = idxBars;
+                  state.regimeCache[idxSym] = computeRegimeFromBars(idxBars);
+                }
+              });
+              dailyMap.forEach((pb, pSym) => {
+                if (!state.peerDailyCache[pSym] && pb && pb.length >= 15) state.peerDailyCache[pSym] = pb;
+              });
+            } else {
+              await runWithConcurrency(state.plannerItems, conc, async (item) => {
+                try {
+                  if (await fetchPlannerBarsForItem(item, false)) ok++;
+                } catch (itemErr) {
+                  failed.push(item.symbol);
+                } finally {
+                  done++;
+                  if (statusEl && (done % 4 === 0 || done === total)) {
+                    const s = statusEl.querySelector('span');
+                    if (s) s.textContent = `Refreshing ${state.plannerTf} bars (${done}/${total})...`;
+                  }
+                }
+              });
             }
             const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
             saveState();
