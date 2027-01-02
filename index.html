@@ -1874,7 +1874,14 @@
           return { entryIdx: idx, exitIdx: idx, estimated: false };
         }
 
-        const pool = dayMatches.length ? dayMatches : bars.map((b, i) => ({ i, mins: tcParseClockMins(b.time) }));
+        // If entryPrice never traded on exit date (multi-day swing!), search across all fetched bars so entry lands on the real prior-day candle
+        const entryHitOnExitDay = dayMatches.some(p => {
+          const b = bars[p.i];
+          return tc.entryPrice > 0 && tc.entryPrice >= b.l * 0.999 && tc.entryPrice <= b.h * 1.001;
+        });
+        const pool = (!isDaily && dayMatches.length && entryHitOnExitDay)
+          ? dayMatches
+          : bars.map((b, i) => ({ i, mins: tcParseClockMins(b.time) }));
         const eMins = tcParseClockMins(tc.entryTime);
         const xMins = tcParseClockMins(tc.exitTime);
         const hasRealEntryTime = (eMins !== null && eMins !== 720);
@@ -1961,11 +1968,11 @@
         const safeAnchor = isNaN(anchorMs) ? Date.now() : anchorMs;
         const nowCap = Date.now() - 16 * 60000;
         const isOneMin = alpacaTf === '1Min';
-        const startMs = isDaily ? (safeAnchor - 150 * 86400000) : (isOneMin ? (safeAnchor - 12 * 3600000) : (safeAnchor - 6 * 86400000));
+        const startMs = isDaily ? (safeAnchor - 150 * 86400000) : (isOneMin ? (safeAnchor - 12 * 3600000) : (safeAnchor - (alpacaTf === '30Min' ? 18 : 10) * 86400000));
         const endMs = Math.min(nowCap, isDaily ? (safeAnchor + 14 * 86400000) : (safeAnchor + 4 * 3600000));
         const startIso = new Date(startMs).toISOString();
         const endIso = new Date(Math.max(startMs + 3600000, endMs)).toISOString();
-        const fetchLimit = isDaily ? 110 : (isOneMin ? 1000 : Math.max(limit * 3, 240));
+        const fetchLimit = isDaily ? 110 : (isOneMin ? 1000 : Math.max(limit * 4, 480));
 
         let usedFeed = 'sip';
         let data;
@@ -2164,12 +2171,40 @@
           ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(pad.left + plotW, y); ctx.stroke();
           ctx.fillText(val.toFixed(dec), pad.left + plotW + 5, y + 3);
         }
-        const xStep = Math.max(1, Math.floor(bars.length / 6));
-        ctx.textAlign = 'center';
-        for (let i = 0; i < bars.length; i += xStep) {
-          const x = xBar(i);
-          ctx.beginPath(); ctx.moveTo(x, pad.top); ctx.lineTo(x, pad.top + plotH); ctx.stroke();
-          ctx.fillText(bars[i].time, x, pad.top + plotH + 14);
+        const barDays = bars.map(b => {
+          const dt = b.datetime || '';
+          return dt.includes('T') ? ((tcBarEtParts(dt) || {}).date || '') : dt.slice(0, 10);
+        });
+        const isMultiDay = !isDaily && new Set(barDays.filter(Boolean)).size > 1;
+        if (isMultiDay) {
+          ctx.save();
+          ctx.setLineDash([2, 3]);
+          ctx.strokeStyle = 'rgba(148,163,184,0.28)';
+          ctx.fillStyle = '#94a3b8';
+          ctx.font = '600 8.5px Inter, system-ui, sans-serif';
+          ctx.textAlign = 'left';
+          let prevD = '';
+          for (let i = 0; i < bars.length; i++) {
+            const d = barDays[i];
+            if (d && d !== prevD) {
+              const x = xBar(i);
+              if (i > 0) {
+                ctx.beginPath(); ctx.moveTo(x, pad.top); ctx.lineTo(x, pad.top + plotH); ctx.stroke();
+              }
+              const lbl = d.length >= 10 ? d.slice(5).replace('-', '/') : d;
+              if (x < pad.left + plotW - 26) ctx.fillText(lbl, x + 2, pad.top + plotH + 14);
+              prevD = d;
+            }
+          }
+          ctx.restore();
+        } else {
+          const xStep = Math.max(1, Math.floor(bars.length / 6));
+          ctx.textAlign = 'center';
+          for (let i = 0; i < bars.length; i += xStep) {
+            const x = xBar(i);
+            ctx.beginPath(); ctx.moveTo(x, pad.top); ctx.lineTo(x, pad.top + plotH); ctx.stroke();
+            ctx.fillText(bars[i].time, x, pad.top + plotH + 14);
+          }
         }
         ctx.restore();
 
@@ -4363,7 +4398,7 @@
         if (!useAlpaca && !getTdKey()) {
           throw new Error('NO_API_KEY');
         }
-        const tcLimit = tf === '1D' ? 90 : (tf === '1m' ? 390 : (tf === '5m' ? 78 : 52));
+        const tcLimit = tf === '1D' ? 90 : (tf === '1m' ? 390 : (tf === '5m' ? 156 : 130));
         const bars = useAlpaca
           ? await fetchAlpacaBarsForDate(tc.symbol, tf, tc.date, tcLimit)
           : await fetchTdBarsForDate(tc.symbol, tf, tc.date, tcLimit);
